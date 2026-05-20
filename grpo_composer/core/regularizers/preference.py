@@ -2,131 +2,157 @@
 Preference Regularizers
 
 This module implements preference-based regularization (AMIR-GRPO).
-Uses intra-group reward rankings to form implicit preference pairs and apply DPO-style loss.
+Uses prompt-local reward rankings to form implicit preference pairs and apply
+DPO-style loss.
 
 Paper: AMIR-GRPO
 ----------------
-Adds a DPO-style contrastive preference regularizer using implicit preference pairs 
-from intra-group reward rankings.
+Adds a DPO-style contrastive preference regularizer using implicit preference
+pairs from intra-group reward rankings.
 
 Formulas:
 ---------
 1. Implicit Preference Set:
-   S(q) = {(i, j) | r_i > r_j, r_i - r_j > δ_r}
-   (Only pairs with sufficient reward gap are considered)
+   S(q) = {(i, j) | r_i > r_j, r_i - r_j > delta_r}
+   Only pairs with sufficient reward gap are considered.
 
 2. DPO-Style Logit:
-   z_{i,j}(θ) = β_DPO * [(ℓ_θ(q, o_i) - ℓ_ref(q, o_i)) - (ℓ_θ(q, o_j) - ℓ_ref(q, o_j))]
-   where ℓ is length-normalized log-probability.
+   z_{i,j}(theta) = beta_DPO * [(ell_theta(q, o_i) - ell_ref(q, o_i)) -
+                                (ell_theta(q, o_j) - ell_ref(q, o_j))]
+   where ell is length-normalized log-probability.
 
 3. Preference Regularizer:
-   J_pref(θ) = E_{(q,i,j) ~ S} [ log σ(z_{i,j}(θ)) ]
+   J_pref(theta) = E_{(q,i,j) ~ S} [ log sigmoid(z_{i,j}(theta)) ]
 
 4. Final Objective:
-   J_AMIR-GRPO(θ) = J_GRPO(θ) + λ_reg * J_pref(θ)
+   J_AMIR-GRPO(theta) = J_GRPO(theta) + lambda_reg * J_pref(theta)
 
 Note on sign convention:
-   J_pref is a REWARD (to maximize). Since we MINIMIZE loss in the composer,
-   we return -J_pref so that: loss = pg_loss + λ_reg * (-J_pref)
-   effectively does: loss = pg_loss - λ_reg * J_pref (maximizes J_pref).
+   J_pref is a reward to maximize. Since we minimize loss in the composer,
+   we return -J_pref so that loss = pg_loss + lambda_reg * (-J_pref).
 """
 
+from __future__ import annotations
+
+from typing import Any
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict, Any, Tuple
+
 from .base import Regularizer
 
+
+def _uid_groups(uid: Any, batch_size: int) -> list[list[int]]:
+    if isinstance(uid, torch.Tensor):
+        uid_values = uid.detach().cpu().tolist()
+    else:
+        tolist = getattr(uid, "tolist", None)
+        uid_values = tolist() if callable(tolist) else list(uid)
+
+    if len(uid_values) != batch_size:
+        raise ValueError(f"uid length must match batch size {batch_size}, got {len(uid_values)}")
+
+    groups: dict[Any, list[int]] = {}
+    group_order: list[Any] = []
+    for idx, key in enumerate(uid_values):
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append(idx)
+    return [groups[key] for key in group_order]
+
+
+def _resolve_rollout_n(kwargs: dict[str, Any]) -> int | None:
+    rollout_n = kwargs.get("rollout_n")
+    if rollout_n is None:
+        rollout_n = kwargs.get("n")
+    if rollout_n is None:
+        return None
+    try:
+        return int(rollout_n)
+    except Exception as exc:
+        raise ValueError(f"rollout_n must be an integer, got {rollout_n!r}") from exc
+
+
 class PreferenceRegularizer(Regularizer):
-    """
-    AMIR-GRPO Preference Regularizer.
-    
-    Constructs implicit preference pairs from the generated group based on reward differences.
-    Applies a DPO-style objective to these pairs to reinforce the preference for higher-reward outputs.
-    """
-    
+    """AMIR-GRPO preference regularizer with prompt-local pair construction."""
+
     def __init__(
         self,
-        beta_dpo: float = 0.1,  # Corresponds to β_DPO in formula
-        delta_reward: float = 0.0, # Minimum reward gap for valid pair
+        beta_dpo: float = 0.1,
+        delta_reward: float = 0.0,
     ):
         super().__init__()
         self.beta_dpo = beta_dpo
         self.delta_reward = delta_reward
-        
+
     def compute_regularization(
         self,
-        log_probs: torch.Tensor,        # (B, T) — current policy log-probs per token
-        ref_log_probs: torch.Tensor,    # (B, T) — reference policy log-probs per token
-        rewards: torch.Tensor,          # (B,) — scalar reward per sequence
-        mask: torch.Tensor,             # (B, T) — valid token mask
-        **kwargs: Any
+        log_probs: torch.Tensor,
+        ref_log_probs: torch.Tensor,
+        rewards: torch.Tensor,
+        mask: torch.Tensor,
+        **kwargs: Any,
     ) -> torch.Tensor:
         """
-        Computes the AMIR-GRPO preference regularization term.
-        
-        Steps:
-        1. Compute length-normalized sequence log-probs:
-           ℓ_θ(o_i) = (1/|o_i|) Σ_t log π_θ(o_{i,t}|...)
-           ℓ_ref(o_i) = (1/|o_i|) Σ_t log π_ref(o_{i,t}|...)
-        
-        2. Identify valid pairs (i, j) where r_i > r_j + δ_r
-        
-        3. For each pair, compute DPO logit:
-           z_{i,j} = β_DPO * [(ℓ_θ(o_i) - ℓ_ref(o_i)) - (ℓ_θ(o_j) - ℓ_ref(o_j))]
-        
-        4. Compute log σ(z_{i,j}) for all pairs
-        
-        5. Return negative mean (we minimize loss, but J_pref should be maximized)
+        Compute AMIR preference loss independently within each prompt uid group.
 
-        Shape Flow:
-            log_probs: (B, T), ref_log_probs: (B, T), mask: (B, T)
-            seq_lengths: (B,) — count valid tokens
-            ell_theta: (B,) — length-normalized log-prob under current policy
-            ell_ref: (B,) — length-normalized log-prob under reference
-            log_ratio: (B,) — ℓ_θ - ℓ_ref per sequence
-            z_{i,j}: (num_pairs,) — DPO logits for all valid pairs
-            loss: scalar — -mean(log σ(z))
+        Shape flow:
+            log_probs/ref_log_probs/mask: (B, T)
+            rewards: (B,)
+            uid: length B, with rollout siblings sharing the same uid
         """
-        B = log_probs.shape[0]
-        
-        import os
-        if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
-            print(f"[composer-debug][preference] B={B} "
-                  f"log_probs: {log_probs.shape} | ref_log_probs: {ref_log_probs.shape} "
-                  f"identical: {torch.equal(log_probs, ref_log_probs)}")
+        batch_size = log_probs.shape[0]
 
-        # Step 1: Length-normalized sequence log-probs
-        seq_lengths = mask.sum(dim=-1).clamp(min=1)  # (B,)
-        ell_theta = (log_probs * mask).sum(dim=-1) / seq_lengths     # (B,)
-        ell_ref = (ref_log_probs * mask).sum(dim=-1) / seq_lengths   # (B,)
-        
-        # Log-ratio per sequence: ℓ_θ(o_i) - ℓ_ref(o_i)
-        log_ratio = ell_theta - ell_ref  # (B,)
-        
-        # Step 2: Construct implicit preference pairs vectorially
-        # S(q) = {(i, j) | r_i > r_j, r_i - r_j > δ_r}
-        
-        # compute (B, B) matrix of reward differences where element [i, j] is r_i - r_j
-        reward_diffs = rewards.unsqueeze(1) - rewards.unsqueeze(0)  # (B, B)
-        
-        # A valid pair (i, j) must win by more than delta_reward
-        valid_pairs_mask = reward_diffs > self.delta_reward  # (B, B)
-        
-        # If no pairs cross the margin, return zero loss immediately
-        if not valid_pairs_mask.any():
-            return torch.tensor(0.0, device=log_probs.device)
-            
-        # Step 3: DPO logit matrix: (log_ratio_i - log_ratio_j)
-        log_ratio_diffs = log_ratio.unsqueeze(1) - log_ratio.unsqueeze(0)  # (B, B)
-        z_matrix = log_ratio_diffs * self.beta_dpo  # (B, B)
-        
-        # Select only the valid pairs
-        # z_valid has shape (num_pairs,)
-        z_valid = z_matrix[valid_pairs_mask]
-        
-        # Step 4: Compute log σ(z_{i,j}) for all pairs
-        log_sigmoid_z = F.logsigmoid(z_valid)  # (num_pairs,)
-        
-        # Step 5: Return NEGATIVE mean (since we minimize loss, but want to maximize J_pref)
-        return -log_sigmoid_z.mean()
+        uid = kwargs.get("uid")
+        if uid is None:
+            uid = kwargs.get("composer_uid")
+        if uid is None:
+            raise ValueError("AMIR preference regularization requires uid for prompt-local pair construction.")
+
+        groups = _uid_groups(uid, batch_size)
+        rollout_n = _resolve_rollout_n(kwargs)
+        if rollout_n is not None:
+            bad_group_sizes = sorted({len(indices) for indices in groups if len(indices) != rollout_n})
+            if bad_group_sizes:
+                raise ValueError(
+                    "AMIR preference regularization requires complete rollout groups per microbatch: "
+                    f"expected every uid count to equal rollout_n={rollout_n}, got sizes {bad_group_sizes}."
+                )
+
+        import os
+
+        if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
+            print(
+                f"[composer-debug][preference] B={batch_size} "
+                f"groups={len(groups)} log_probs={log_probs.shape} "
+                f"ref_log_probs={ref_log_probs.shape} identical={torch.equal(log_probs, ref_log_probs)}"
+            )
+
+        seq_lengths = mask.sum(dim=-1).clamp(min=1)
+        ell_theta = (log_probs * mask).sum(dim=-1) / seq_lengths
+        ell_ref = (ref_log_probs * mask).sum(dim=-1) / seq_lengths
+        log_ratio = ell_theta - ell_ref
+
+        group_losses = []
+        zero = log_ratio.sum() * 0.0
+
+        for indices in groups:
+            idx_tensor = torch.as_tensor(indices, dtype=torch.long, device=log_probs.device)
+            group_rewards = rewards.index_select(0, idx_tensor)
+            group_log_ratio = log_ratio.index_select(0, idx_tensor)
+
+            reward_diffs = group_rewards.unsqueeze(1) - group_rewards.unsqueeze(0)
+            valid_pairs_mask = reward_diffs > self.delta_reward
+
+            if not valid_pairs_mask.any():
+                group_losses.append(zero)
+                continue
+
+            log_ratio_diffs = group_log_ratio.unsqueeze(1) - group_log_ratio.unsqueeze(0)
+            z_valid = (log_ratio_diffs * self.beta_dpo)[valid_pairs_mask]
+            group_losses.append(-F.logsigmoid(z_valid).mean())
+
+        if not group_losses:
+            return zero
+        return torch.stack(group_losses).mean()

@@ -17,11 +17,29 @@
 
 algorithm:
   adv_estimator: grpo
+data:
+  preset: amir_gsm8k
+reward_model:
+  reward_manager: naive
+  enable: false
+custom_reward_function:
+  path: grpo_composer/rewards/amir_xml.py
+  name: compute_score
+  reward_kwargs:
+    calibration: false
+    correctness_weight: 1.0
+    strict_format_weight: 1.0
+    xml_weight: 1.0
+    int_weight: 1.0
+    brier_weight: 0.0
 actor_rollout_ref:
   actor:
     use_kl_loss: true
     kl_loss_coef: 0.0
     kl_loss_type: kl
+    use_dynamic_bsz: false
+    shuffle: false
+    ppo_micro_batch_size_per_gpu: 8
     policy_loss:
       loss_mode: composer
   rollout:

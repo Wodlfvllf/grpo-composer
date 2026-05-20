@@ -1,0 +1,16 @@
+# Dataset overlay: AMIR-style GSM8K with XML output contract
+# The parquet prompt uses a system message requiring:
+# <think>...</think><answer>\boxed{...}</answer>
+
+data:
+  preset: amir_gsm8k
+  train_batch_size: 256
+  max_prompt_length: 1024
+  max_response_length: 1024
+  filter_overlong_prompts: true
+  truncation: right
+  shuffle: true
+
+reward_model:
+  reward_manager: naive
+  enable: false

@@ -109,13 +109,35 @@ def reg_preference(log_prob, old_log_prob, response_mask, config, **kwargs):
     if ref_log_prob is None:
         ref_log_prob = kwargs.get("composer_ref_log_probs")
     if ref_log_prob is None:
-        ref_log_prob = old_log_prob
+        raise ValueError(
+            "regularizer='preference' requires reference log probabilities. Provide one of: ref_log_probs, ref_log_prob, or composer_ref_log_probs."
+        )
+    ref_log_prob = _as_tensor(ref_log_prob, name="ref_log_probs", device=log_prob.device)
+    _validate_tensor_shape(ref_log_prob, ndim=(2,), first_dim=log_prob.shape[0], name="ref_log_probs")
+    if ref_log_prob.shape != log_prob.shape:
+        raise ValueError(
+            f"ref_log_probs shape must match log_prob shape, got {ref_log_prob.shape} vs {log_prob.shape}"
+        )
+
+    uid = kwargs.get("uid")
+    if uid is None:
+        uid = kwargs.get("composer_uid")
+    if uid is None:
+        raise ValueError(
+            "regularizer='preference' requires uid so AMIR preference pairs are constructed within each prompt group."
+        )
+
+    rollout_n = kwargs.get("rollout_n")
+    if rollout_n is None:
+        rollout_n = kwargs.get("n")
 
     return regularizer.compute_regularization(
         log_probs=log_prob,
         ref_log_probs=ref_log_prob,
         rewards=rewards,
         mask=response_mask,
+        uid=uid,
+        rollout_n=rollout_n,
     )
 
 

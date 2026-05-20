@@ -771,6 +771,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
 
     def _validate_supported_modes(self) -> None:
         self._enforce_balance_batch_disabled()
+        self._validate_grouped_rollout_config_static()
 
     def _enforce_balance_batch_disabled(self) -> None:
         # veRL's balance_batch reshuffles rows and breaks GRPO/PVPO grouping guarantees.
@@ -781,6 +782,162 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                 "Shuffling breaks grouped rollouts and can invalidate PVPO/GRPO advantages."
             )
             self.config.trainer.balance_batch = False
+
+    def _grouped_rollout_required(self) -> bool:
+        composer_cfg = getattr(self, "composer_config_dict", {})
+        regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
+        agg_mode = str(_cfg_get(composer_cfg, "agg_mode", "token_mean")).lower()
+        return regularizer == "preference" or agg_mode == "difficulty_weighted"
+
+    def _rollout_n(self) -> int:
+        rollout_n = _cfg_get_nested(self.config, ("actor_rollout_ref", "rollout", "n"), 1)
+        try:
+            rollout_n = int(rollout_n)
+        except Exception as exc:
+            raise ValueError(f"actor_rollout_ref.rollout.n must be an integer, got {rollout_n!r}") from exc
+        if rollout_n <= 0:
+            raise ValueError(f"actor_rollout_ref.rollout.n must be positive, got {rollout_n}")
+        return rollout_n
+
+    def _validate_grouped_rollout_config_static(self) -> None:
+        if not self._grouped_rollout_required():
+            return
+
+        actor_cfg = self.config.actor_rollout_ref.actor
+        rollout_n = self._rollout_n()
+        errors: list[str] = []
+
+        if bool(_cfg_get(actor_cfg, "use_dynamic_bsz", False)):
+            errors.append("actor.use_dynamic_bsz must be false for grouped AMIR/preference updates")
+        if bool(_cfg_get(actor_cfg, "shuffle", False)):
+            errors.append("actor.shuffle must be false for grouped AMIR/preference updates")
+
+        deprecated_micro = _cfg_get(actor_cfg, "ppo_micro_batch_size", None)
+        micro = _cfg_get(actor_cfg, "ppo_micro_batch_size_per_gpu", None)
+        if deprecated_micro is not None and micro is None:
+            errors.append(
+                "actor.ppo_micro_batch_size is ambiguous after distributed normalization; "
+                "set actor.ppo_micro_batch_size_per_gpu explicitly"
+            )
+        if micro is None:
+            errors.append("actor.ppo_micro_batch_size_per_gpu must be set for grouped AMIR/preference updates")
+        else:
+            try:
+                micro = int(micro)
+                if micro < rollout_n:
+                    errors.append(
+                        "actor.ppo_micro_batch_size_per_gpu must be >= rollout.n "
+                        f"({micro} < {rollout_n})"
+                    )
+                if micro % rollout_n != 0:
+                    errors.append(
+                        "actor.ppo_micro_batch_size_per_gpu must be a multiple of rollout.n "
+                        f"({micro} % {rollout_n} != 0)"
+                    )
+            except Exception as exc:
+                errors.append(f"actor.ppo_micro_batch_size_per_gpu must be an integer, got {micro!r}: {exc}")
+
+        if errors:
+            raise ValueError("Grouped rollout config validation failed:\n- " + "\n- ".join(errors))
+
+    def _actor_dp_size(self) -> Optional[int]:
+        worker_group = getattr(self, "actor_rollout_wg", None)
+        if worker_group is None:
+            return None
+
+        mapping = None
+        dispatch_info = getattr(worker_group, "_dispatch_info", None)
+        if isinstance(dispatch_info, dict):
+            mapping = dispatch_info.get("actor")
+
+        if mapping is None:
+            query = getattr(worker_group, "_query_dispatch_info", None)
+            if callable(query):
+                try:
+                    mapping = query("actor")
+                    if isinstance(dispatch_info, dict):
+                        dispatch_info["actor"] = mapping
+                except Exception:
+                    mapping = None
+
+        if mapping is not None:
+            try:
+                values = [int(value) for value in mapping]
+                if values:
+                    return max(values) + 1
+            except Exception:
+                pass
+
+        world_size = getattr(worker_group, "world_size", None)
+        if world_size is None:
+            return None
+        try:
+            return int(world_size)
+        except Exception:
+            return None
+
+    def _validate_grouped_rollout_batch(self, batch_size: int | None, uid: Any, errors: list[str]) -> None:
+        if not self._grouped_rollout_required() or batch_size is None:
+            return
+
+        rollout_n = self._rollout_n()
+        if uid is None:
+            errors.append("uid is required for grouped AMIR/preference updates")
+            return
+
+        if isinstance(uid, torch.Tensor):
+            uid_arr = uid.detach().cpu().numpy()
+        else:
+            uid_arr = np.asarray(uid)
+        if uid_arr.ndim != 1 or uid_arr.shape[0] != batch_size:
+            errors.append(f"uid must be shape [B={batch_size}], got {tuple(uid_arr.shape)}")
+            return
+
+        uid_counts: dict[Any, int] = defaultdict(int)
+        for key in uid_arr.tolist():
+            uid_counts[key] += 1
+        bad_counts = sorted({int(count) for count in uid_counts.values() if int(count) != rollout_n})
+        if bad_counts:
+            errors.append(
+                "each uid must appear exactly rollout.n times before actor dispatch; "
+                f"expected {rollout_n}, got counts {bad_counts}"
+            )
+
+        if batch_size % rollout_n != 0:
+            errors.append(f"actor update batch size B={batch_size} must be divisible by rollout.n={rollout_n}")
+
+        actor_dp_size = self._actor_dp_size()
+        if actor_dp_size is not None and actor_dp_size > 0:
+            if batch_size % actor_dp_size != 0:
+                errors.append(
+                    f"actor update batch size B={batch_size} must be divisible by actor DP size {actor_dp_size}"
+                )
+            else:
+                local_rows = batch_size // actor_dp_size
+                if local_rows % rollout_n != 0:
+                    errors.append(
+                        "each actor DP worker must receive complete rollout groups: "
+                        f"local rows {local_rows} is not divisible by rollout.n={rollout_n}"
+                    )
+
+            actor_cfg = self.config.actor_rollout_ref.actor
+            mini = _cfg_get(actor_cfg, "ppo_mini_batch_size", None)
+            if mini is not None:
+                try:
+                    mini = int(mini)
+                    normalized_mini = (mini * rollout_n) // actor_dp_size
+                    if (mini * rollout_n) % actor_dp_size != 0:
+                        errors.append(
+                            "normalized actor.ppo_mini_batch_size would be truncated by actor DP size: "
+                            f"{mini} * {rollout_n} is not divisible by {actor_dp_size}"
+                        )
+                    elif normalized_mini % rollout_n != 0:
+                        errors.append(
+                            "normalized actor.ppo_mini_batch_size must be a multiple of rollout.n: "
+                            f"{normalized_mini} % {rollout_n} != 0"
+                        )
+                except Exception as exc:
+                    errors.append(f"actor.ppo_mini_batch_size must be an integer, got {mini!r}: {exc}")
 
     def _validate_actor_batch_contract(self, batch: Any) -> None:
         """Fail-fast validation before veRL microbatch update begins."""
@@ -840,6 +997,8 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
         if agg_mode == "difficulty_weighted" and batch_size is not None:
             if uid is None:
                 errors.append("`uid` is required for agg_mode=difficulty_weighted")
+
+        self._validate_grouped_rollout_batch(batch_size, uid, errors)
 
         if errors:
             raise ValueError(

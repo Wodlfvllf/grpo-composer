@@ -48,6 +48,56 @@ def _prepare_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
     val_dataset.to_parquet(str(val_path))
     return str(train_path), str(val_path)
 
+
+_AMIR_XML_SYSTEM_PROMPT = """A conversation between User and Assistant. The user asks a question, and the Assistant solves it.
+The Assistant first writes the reasoning process, then writes the final answer.
+The reasoning process and answer must be enclosed within <think> </think> and <answer> </answer> tags.
+Please reason step by step, and put the final answer within \\boxed{} inside the answer tag.
+The final format must be:
+<think> reasoning process here </think>
+<answer> \\boxed{final answer here} </answer>
+"""
+
+
+def _prepare_amir_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    train_path = output_dir / "train_amir_gsm8k.parquet"
+    val_path = output_dir / "test_amir_gsm8k.parquet"
+
+    if train_path.exists() and val_path.exists():
+        return str(train_path), str(val_path)
+
+    dataset = load_dataset("openai/gsm8k", "main")
+
+    def make_map_fn(split: str):
+        def process_fn(example, idx):
+            solution = _extract_gsm8k_solution(example["answer"])
+            return {
+                "data_source": "amir_gsm8k",
+                "prompt": [
+                    {"role": "system", "content": _AMIR_XML_SYSTEM_PROMPT},
+                    {"role": "user", "content": example["question"]},
+                ],
+                "ability": "math",
+                "reward_model": {
+                    "style": "rule",
+                    "ground_truth": solution,
+                },
+                "extra_info": {
+                    "split": split,
+                    "index": idx,
+                    "reward_schema": "amir_xml",
+                },
+            }
+
+        return process_fn
+
+    train_dataset = dataset["train"].map(make_map_fn("train"), with_indices=True)
+    val_dataset = dataset["test"].map(make_map_fn("test"), with_indices=True)
+    train_dataset.to_parquet(str(train_path))
+    val_dataset.to_parquet(str(val_path))
+    return str(train_path), str(val_path)
+
 def _extract_boxed_answer(solution: str) -> str:
     """Extract content inside the last \\boxed{...} from a MATH solution."""
     idx = solution.rfind("\\boxed{")
@@ -394,6 +444,7 @@ def _prepare_livecodebench_dataset(output_dir: Path) -> tuple[str, str]:
 
 _PRESET_REGISTRY = {
     "gsm8k":           ("gsm8k",          _prepare_gsm8k_dataset),
+    "amir_gsm8k":      ("amir_gsm8k",     _prepare_amir_gsm8k_dataset),
     "math":            ("lighteval_math", _prepare_light_eval_maths_dataset),
     "math-hard":       ("lighteval_math", _prepare_light_eval_maths_dataset),
     "lighteval":       ("lighteval_math", _prepare_light_eval_maths_dataset),

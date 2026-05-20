@@ -54,6 +54,36 @@ from .utils import (
 )
 
 
+def _uid_list(uid: Any, batch_size: int) -> list[Any]:
+    if uid is None:
+        raise ValueError("uid is required for grouped AMIR/preference microbatches")
+    if isinstance(uid, torch.Tensor):
+        values = uid.detach().cpu().tolist()
+    else:
+        tolist = getattr(uid, "tolist", None)
+        values = tolist() if callable(tolist) else list(uid)
+    if len(values) != batch_size:
+        raise ValueError(f"uid length must match microbatch B={batch_size}, got {len(values)}")
+    return values
+
+
+def _validate_preference_microbatch(uid: Any, batch_size: int, rollout_n: int | None) -> None:
+    if rollout_n is None or rollout_n <= 0:
+        raise ValueError("regularizer='preference' requires rollout_n in batch.meta_info for grouping checks")
+    values = _uid_list(uid, batch_size)
+    counts: dict[Any, int] = defaultdict(int)
+    for key in values:
+        counts[key] += 1
+    bad_counts = sorted({int(count) for count in counts.values() if int(count) != int(rollout_n)})
+    if bad_counts:
+        raise ValueError(
+            "regularizer='preference' requires every actor microbatch to contain complete prompt groups: "
+            f"expected uid count {int(rollout_n)}, got counts {bad_counts}. "
+            "Set actor.use_dynamic_bsz=false, actor.shuffle=false, and make ppo_micro_batch_size_per_gpu "
+            "a multiple of rollout.n."
+        )
+
+
 if DataParallelPPOActor is None:
     class ComposerDataParallelPPOActor:  # type: ignore[no-redef]
         """Stub used when verl is unavailable so the module imports cleanly."""
@@ -508,6 +538,8 @@ else:
                     "actor/kl_loss": 0.0,
                 }
                 agg_mode = _cfg_get(composer_cfg, "agg_mode", "token_mean")
+                regularizer_name = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
+                preference_enabled = regularizer_name == "preference"
                 daro_enabled = agg_mode == "difficulty_weighted"
                 daro_num_bins = int(_cfg_get(composer_cfg, "difficulty_bins", 10))
                 daro_eps = float(_cfg_get(composer_cfg, "difficulty_epsilon", 1e-8))
@@ -515,6 +547,29 @@ else:
                 if daro_module is not None:
                     daro_num_bins = int(getattr(daro_module, "num_bins", daro_num_bins))
                     daro_eps = float(getattr(daro_module, "epsilon", daro_eps))
+
+                if preference_enabled:
+                    if self.config.use_dynamic_bsz:
+                        raise ValueError("regularizer='preference' requires actor.use_dynamic_bsz=false")
+                    if bool(getattr(self.config, "shuffle", False)):
+                        raise ValueError("regularizer='preference' requires actor.shuffle=false")
+                    if rollout_n is None or rollout_n <= 0:
+                        raise ValueError("regularizer='preference' requires rollout_n in batch.meta_info")
+                    micro_size = getattr(self.config, "ppo_micro_batch_size_per_gpu", None)
+                    if micro_size is None:
+                        raise ValueError("regularizer='preference' requires actor.ppo_micro_batch_size_per_gpu")
+                    micro_size = int(micro_size)
+                    if micro_size < rollout_n or micro_size % rollout_n != 0:
+                        raise ValueError(
+                            "regularizer='preference' requires actor.ppo_micro_batch_size_per_gpu "
+                            f"to be >= rollout_n and divisible by rollout_n, got {micro_size} and {rollout_n}"
+                        )
+                    mini_size = int(getattr(self.config, "ppo_mini_batch_size"))
+                    if mini_size % rollout_n != 0:
+                        raise ValueError(
+                            "regularizer='preference' requires normalized actor.ppo_mini_batch_size "
+                            f"to be divisible by rollout_n, got {mini_size} and {rollout_n}"
+                        )
 
                 for _ in range(self.config.ppo_epochs):
                     for batch_idx, mini_batch in enumerate(mini_batches):
@@ -683,6 +738,13 @@ else:
                             response_mask = model_inputs["response_mask"]
                             old_log_prob = model_inputs["old_log_probs"]
                             advantages = model_inputs["advantages"]
+
+                            if preference_enabled:
+                                _validate_preference_microbatch(
+                                    model_inputs.get("uid", None),
+                                    int(response_mask.shape[0]),
+                                    rollout_n,
+                                )
 
                             hidden_states = model_inputs.get("response_hidden_states", None)
                             if hidden_states is None:
