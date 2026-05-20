@@ -26,12 +26,14 @@ custom_reward_function:
   path: grpo_composer/rewards/amir_xml.py
   name: compute_score
   reward_kwargs:
+    # Switch to true for upstream AMIR's calibrated prompt/reward mode:
+    # <think>, <answer>, <analysis>, and <confidence>.
     calibration: false
     correctness_weight: 1.0
     strict_format_weight: 1.0
     xml_weight: 1.0
     int_weight: 1.0
-    brier_weight: 0.0
+    brier_weight: 1.0
 actor_rollout_ref:
   actor:
     use_kl_loss: true

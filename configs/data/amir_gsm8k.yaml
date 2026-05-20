@@ -1,6 +1,6 @@
-# Dataset overlay: AMIR-style GSM8K with XML output contract
-# The parquet prompt uses a system message requiring:
-# <think>...</think><answer>\boxed{...}</answer>
+# Dataset overlay: AMIR-style GSM8K with XML output contract.
+# configs/papers/amir_grpo.yaml controls base vs calibrated prompting through
+# custom_reward_function.reward_kwargs.calibration.
 
 data:
   preset: amir_gsm8k

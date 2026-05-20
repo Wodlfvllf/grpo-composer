@@ -44,6 +44,7 @@ non-default `algorithm.adv_estimator`.
 | Dataset | Reward shape | Wired in this repo | Needs custom advantage? | Needs custom reward pipeline? | Needs reference rewards? | Needs trained RM? | Needs strata ids? |
 |---|---|---|---|---|---|---|---|
 | **GSM8K** | binary 0/1 (string match) | ✅ `gsm8k.yaml` (veRL `gsm8k` scorer) | no | no | no | no | no |
+| **AMIR-GSM8K** | AMIR XML scalar reward | ✅ `amir_gsm8k.yaml` + custom AMIR scorer | no | no | yes, for preference regularizer | no | no |
 | **MATH / MATH-Hard** | binary 0/1 (boxed compare) | ✅ `math.yaml` (veRL `math_reward` scorer) | no | no | no | no | no |
 | **DAPO-Math-17K** | binary 0/1 (boxed compare) | ✅ `dapo_math_17k.yaml` (veRL `math_dapo` scorer) | no | optional `length_dependent` | no | no | no |
 | **AIME 2024** | binary 0/1 (integer match) | ✅ `aime.yaml` (veRL `math_dapo` scorer via `aime*` prefix) | no | no | no | no | no |
@@ -95,6 +96,11 @@ veRL 0.6.1 ships scorers for these `data_source` strings out of the box:
 | Info-GRPO | **single scalar + augmented prompt pairs** | InfoGRPO FlowPlugin pairs each prompt with a perturbed version |
 | Multi-reward composer pipelines | **multiple scalars** | Needs >1 reward column or reward managers stacked |
 | Posterior-GRPO with trained RM | **scalar + RM logits** | Needs separate reward worker |
+
+AMIR-GSM8K uses the upstream AMIR base prompt by default. Set
+`custom_reward_function.reward_kwargs.calibration: true` in the AMIR recipe
+to regenerate/use calibrated parquets with `<analysis>` and `<confidence>`
+sections and to turn on the calibrated reward branch.
 
 ## What the columns map to in code
 

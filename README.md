@@ -134,13 +134,14 @@ GSM8K-style single-signal training.
 
 ## Datasets
 
-Ten datasets are wired in [`scripts/prepare_dataset.py`](scripts/prepare_dataset.py)
+Eleven datasets are wired in [`scripts/prepare_dataset.py`](scripts/prepare_dataset.py)
 with matching overlays in [`configs/data/`](configs/data). Pick one with
 `--dataset-preset <name>` or include the overlay in your recipe.
 
 | Preset | Source | `data_source` | veRL scorer | Status |
 |---|---|---|---|---|
 | `gsm8k` | `openai/gsm8k` | `openai/gsm8k` | `gsm8k` | ✅ runnable |
+| `amir_gsm8k` | `openai/gsm8k` | `amir_gsm8k` | custom AMIR XML scorer | ✅ runnable; `custom_reward_function.reward_kwargs.calibration` switches base vs calibrated prompt |
 | `math` | `lighteval/MATH-Hard` | `lighteval/MATH` | `math_reward` | ✅ runnable |
 | `dapo_math_17k` | `BytedTsinghua-SIA/DAPO-Math-17k` | `math_dapo` | `math_dapo` | ✅ runnable |
 | `aime` | `Maxwell-Jia/AIME_2024` | `aime_2024` | `math_dapo` (via `aime*` prefix) | ✅ runnable |

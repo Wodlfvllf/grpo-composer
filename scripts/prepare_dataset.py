@@ -2,7 +2,8 @@ import re
 
 from datasets import load_dataset
 from pathlib import Path
-from scripts.modal_app import DATA_ROOT
+
+DATA_ROOT = Path("/tmp/grpo_data")
 
 def _extract_gsm8k_solution(answer: str) -> str:
     match = re.search(r"####\s*(-?[0-9\.,]+)", answer)
@@ -49,25 +50,45 @@ def _prepare_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
     return str(train_path), str(val_path)
 
 
-_AMIR_XML_SYSTEM_PROMPT = """A conversation between User and Assistant. The user asks a question, and the Assistant solves it.
-The Assistant first writes the reasoning process, then writes the final answer.
-The reasoning process and answer must be enclosed within <think> </think> and <answer> </answer> tags.
-Please reason step by step, and put the final answer within \\boxed{} inside the answer tag.
-The final format must be:
+_AMIR_XML_BASE_SYSTEM_PROMPT = """A conversation between User and Assistant. The user asks a question, and the Assistant solves it.
+The Assistant first thinks about the reasoning process in the mind, provides the user with the final answer.
+The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively. Please reason step by step, and put your final answer within \\boxed{}.
+The final format that must be followed is:
 <think> reasoning process here </think>
-<answer> \\boxed{final answer here} </answer>
+<answer> final answer here </answer>
 """
 
 
-def _prepare_amir_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
+_AMIR_XML_CALIBRATED_SYSTEM_PROMPT = """A conversation between User and Assistant. The user asks a question, and the Assistant solves it.
+The Assistant first thinks about the reasoning process in the mind, provides the user with the final answer,
+then analyzes its confidence about the solution and provides the user with its confidence level.
+The confidence level is a number between 0 and 1 (inclusive) enclosed within <confidence> </confidence> tags.
+The final answer is enclosed between <answer> </answer> tags.
+The analysis about confidence and uncertainty is enclosed within <analysis> </analysis> tags.
+The Assistant should reason about its confidence in the solution and its uncertainty in the solution within these tags.
+The final format that must be followed is:
+<think> reasoning process here </think>
+<answer> \\boxed{{final answer here}} </answer>
+<analysis> analysis about confidence and uncertainty here </analysis>
+<confidence> confidence level here (number between 0 and 1) </confidence>
+"""
+
+
+def _amir_xml_system_prompt(calibration: bool = False) -> str:
+    return _AMIR_XML_CALIBRATED_SYSTEM_PROMPT if calibration else _AMIR_XML_BASE_SYSTEM_PROMPT
+
+
+def _prepare_amir_gsm8k_dataset(output_dir: Path, *, calibration: bool = False) -> tuple[str, str]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    train_path = output_dir / "train_amir_gsm8k.parquet"
-    val_path = output_dir / "test_amir_gsm8k.parquet"
+    prompt_mode = "calibrated" if calibration else "base"
+    train_path = output_dir / f"train_amir_gsm8k_{prompt_mode}.parquet"
+    val_path = output_dir / f"test_amir_gsm8k_{prompt_mode}.parquet"
 
     if train_path.exists() and val_path.exists():
         return str(train_path), str(val_path)
 
     dataset = load_dataset("openai/gsm8k", "main")
+    system_prompt = _amir_xml_system_prompt(calibration)
 
     def make_map_fn(split: str):
         def process_fn(example, idx):
@@ -75,7 +96,7 @@ def _prepare_amir_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
             return {
                 "data_source": "amir_gsm8k",
                 "prompt": [
-                    {"role": "system", "content": _AMIR_XML_SYSTEM_PROMPT},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": example["question"]},
                 ],
                 "ability": "math",
@@ -86,7 +107,8 @@ def _prepare_amir_gsm8k_dataset(output_dir: Path) -> tuple[str, str]:
                 "extra_info": {
                     "split": split,
                     "index": idx,
-                    "reward_schema": "amir_xml",
+                    "reward_schema": f"amir_xml_{prompt_mode}",
+                    "calibration": calibration,
                 },
             }
 
@@ -461,7 +483,13 @@ _PRESET_REGISTRY = {
 }
 
 
-def _prepare_dataset(train_files: str, val_files: str, dataset_preset: str) -> tuple[str, str]:
+def _prepare_dataset(
+    train_files: str,
+    val_files: str,
+    dataset_preset: str,
+    *,
+    amir_calibration: bool = False,
+) -> tuple[str, str]:
     if train_files and val_files:
         return train_files, val_files
     if train_files or val_files:
@@ -474,4 +502,6 @@ def _prepare_dataset(train_files: str, val_files: str, dataset_preset: str) -> t
             f"Supported: {sorted(_PRESET_REGISTRY)}"
         )
     subdir, fn = _PRESET_REGISTRY[preset]
+    if preset == "amir_gsm8k":
+        return _prepare_amir_gsm8k_dataset(DATA_ROOT / subdir, calibration=amir_calibration)
     return fn(DATA_ROOT / subdir)

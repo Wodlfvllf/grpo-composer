@@ -9,7 +9,7 @@ from scripts.runtime_stack import (
     validate_runtime_stack,
 )
 
-from scripts.launcher_common import composer_yaml_to_overrides, pkg_version
+from scripts.launcher_common import composer_yaml_to_overrides, parse_extra_overrides, pkg_version
 
 from scripts.training_config import (
     prepare_dataset,
@@ -62,6 +62,57 @@ def _read_yaml_data_preset(config_path: Path) -> str:
         return ""
     preset = data.get("preset")
     return preset.strip() if isinstance(preset, str) and preset.strip() else ""
+
+
+def _coerce_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    if isinstance(value, str):
+        lowered = value.strip().strip('"\'').lower()
+        if lowered in {"true", "1", "yes", "y", "on", "calibrated", "calibration"}:
+            return True
+        if lowered in {"false", "0", "no", "n", "off", "base", "uncalibrated"}:
+            return False
+    return None
+
+
+def _read_yaml_amir_calibration(config_path: Path) -> bool | None:
+    try:
+        import yaml  # local import; pyyaml is a hard dependency anyway
+        with config_path.open("r", encoding="utf-8") as f:
+            doc = yaml.safe_load(f) or {}
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    custom_reward = doc.get("custom_reward_function")
+    if not isinstance(custom_reward, dict):
+        return None
+    reward_kwargs = custom_reward.get("reward_kwargs")
+    if not isinstance(reward_kwargs, dict):
+        return None
+    return _coerce_bool(reward_kwargs.get("calibration"))
+
+
+def _extra_override_amir_calibration(extra_overrides: str) -> bool | None:
+    key_name = "custom_reward_function.reward_kwargs.calibration"
+    for item in parse_extra_overrides(extra_overrides):
+        raw = item.strip()
+        while raw.startswith("+"):
+            raw = raw[1:]
+        if "=" not in raw:
+            continue
+        key, value = raw.split("=", 1)
+        if key == key_name:
+            parsed = _coerce_bool(value)
+            if parsed is not None:
+                return parsed
+    return None
 
 
 def _dataset_overlay_overrides(repo_root: Path, dataset_preset: str) -> list[str]:
@@ -129,9 +180,17 @@ def run_training_pipeline(
         # an explicit non-default --dataset-preset always wins.
         dataset_preset = yaml_preset
 
+    amir_calibration = _read_yaml_amir_calibration(config_path)
+    extra_amir_calibration = _extra_override_amir_calibration(extra_overrides)
+    if extra_amir_calibration is not None:
+        amir_calibration = extra_amir_calibration
+
     # ---- pipeline ----
     train_files, val_files = prepare_dataset(
-        train_files, val_files, dataset_preset
+        train_files,
+        val_files,
+        dataset_preset,
+        amir_calibration=bool(amir_calibration),
     )
 
     overrides = build_training_config(

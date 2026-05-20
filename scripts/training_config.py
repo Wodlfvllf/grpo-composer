@@ -11,8 +11,19 @@ from scripts.launcher_common import (
 from scripts.prepare_dataset import _prepare_dataset
 
 
-def prepare_dataset(train_files: str, val_files: str, dataset_preset: str):
-    return _prepare_dataset(train_files, val_files, dataset_preset)
+def prepare_dataset(
+    train_files: str,
+    val_files: str,
+    dataset_preset: str,
+    *,
+    amir_calibration: bool = False,
+):
+    return _prepare_dataset(
+        train_files,
+        val_files,
+        dataset_preset,
+        amir_calibration=amir_calibration,
+    )
 
 
 def build_training_config(
