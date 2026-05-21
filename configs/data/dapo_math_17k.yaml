@@ -4,16 +4,26 @@
 # Reward style: rule-based on ground_truth, like GSM8K/MATH.
 # Composer compatibility: ALL recipes — designed for the full DAPO pipeline
 # (asymmetric clip + dynamic sampling + global-token agg).
+#
+# Fidelity note:
+#   The paper/official veRL DAPO setup used max_response_length=20480 with a
+#   soft overlong buffer of 4096 tokens, reward_manager=dapo, and accuracy-based
+#   dynamic filtering. This overlay intentionally keeps max_response_length=4096
+#   and reward_manager=naive for lower-compute experiments. Override these values
+#   when chasing exact paper reproduction rather than affordable iteration.
 
 data:
   preset: dapo_math_17k
   train_batch_size: 512
   max_prompt_length: 1024
+  # Paper/veRL DAPO uses 20480 with expected length 16384 plus 4096 buffer.
   max_response_length: 4096
   filter_overlong_prompts: true
   truncation: right
   shuffle: true
 
 reward_model:
+  # Paper/veRL DAPO uses reward_manager=dapo for acc metadata and overlong
+  # reward shaping. This default stays naive for lightweight compatibility.
   reward_manager: naive
   enable: false

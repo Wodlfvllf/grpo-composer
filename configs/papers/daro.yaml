@@ -7,6 +7,16 @@
 #   2. Difficulty-weighted aggregation over μ_q bins
 #   3. No explicit KL regularizer
 #   4. Symmetric clipping (standard)
+#
+# Fidelity note:
+#   The DARO math groups prompts by difficulty μ_q and excludes endpoint groups
+#   where μ_q is 0 or 1. The composer actor path computes those bins from uid
+#   groups and token rewards before applying difficulty_weighted aggregation.
+#
+#   This recipe uses rollout.n=4 and difficulty_bins=10 as a compute-scaled
+#   default. If a paper run reports a different group size or binning scheme,
+#   override rollout.n and difficulty_bins here rather than treating the current
+#   values as code-level requirements.
 
 algorithm:
   adv_estimator: grpo
@@ -15,6 +25,7 @@ actor_rollout_ref:
     policy_loss:
       loss_mode: composer
   rollout:
+    # Compute-scaled default; increase if reproducing a paper setting with larger groups.
     n: 4
 composer:
   clip_ratio: 0.2
@@ -22,6 +33,8 @@ composer:
   agg_mode: difficulty_weighted
   regularizer: none
   reg_coef: 0.0
+  # Difficulty bin count is a recipe choice. Endpoint groups are excluded by
+  # the DARO row-context path, not by changing this number.
   difficulty_bins: 10
   difficulty_weight_c: 1.0
 trainer:

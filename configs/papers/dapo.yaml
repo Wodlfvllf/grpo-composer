@@ -7,11 +7,24 @@
 #   2. Global token aggregation: 1/Σ|o_i| (each token weighted equally)
 #   3. No KL penalty (β = 0)
 #   4. Overlong filtering with max_len (handled by veRL rollout config)
+#
+# Fidelity note:
+#   The paper/official veRL run used train_prompt_bsz=512, gen_prompt_bsz=1536,
+#   rollout.n=16, max_response_length=20480, overlong buffer len=4096,
+#   reward_manager=dapo, and filter_groups.metric=acc.
+#
+#   This recipe keeps the DAPO loss shape but uses compute-scaled defaults:
+#   rollout.n=4, max_num_gen_batches=8, and seq_reward filtering. The paired
+#   dapo_math_17k data overlay also uses max_response_length=4096 and the naive
+#   reward manager unless explicitly overridden. These are run-cost choices, not
+#   algorithmic bug fixes. For paper-faithful runs, override those knobs directly.
 
 algorithm:
   adv_estimator: grpo
   filter_groups:
     enable: true
+    # Paper/veRL DAPO uses metric=acc from the DAPO reward manager. This
+    # compute-scaled default filters by scalar sequence reward instead.
     metric: seq_reward
     max_num_gen_batches: 8
 actor_rollout_ref:
@@ -19,6 +32,7 @@ actor_rollout_ref:
     policy_loss:
       loss_mode: composer
   rollout:
+    # Paper/veRL DAPO uses n=16. This smaller group is for cheaper local runs.
     n: 4
 
 composer:
