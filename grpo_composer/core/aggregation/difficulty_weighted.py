@@ -133,7 +133,33 @@ class DifficultyWeightedAggregation(AggregationFunction):
             active_weights = all_weights.index_select(0, active_mu_ids)
             loss_reg = -torch.log(active_weights).sum()
 
-        total_loss = loss_main + loss_reg
+        main_loss_scale = kwargs.get("daro_main_loss_scale")
+        if main_loss_scale is None:
+            main_loss_scale = kwargs.get("composer_daro_main_loss_scale")
+
+        log_weight_scale = kwargs.get("daro_log_weight_scale")
+        if log_weight_scale is None:
+            log_weight_scale = kwargs.get("composer_daro_log_weight_scale")
+
+        if main_loss_scale is None:
+            total_loss = loss_main + loss_reg
+        else:
+            main_scale = torch.as_tensor(main_loss_scale, device=device, dtype=dtype)
+            if main_scale.ndim != 0:
+                raise ValueError("daro_main_loss_scale must be a scalar")
+            if not torch.isfinite(main_scale) or float(main_scale.detach().item()) <= 0.0:
+                raise ValueError(f"daro_main_loss_scale must be positive, got {main_loss_scale!r}")
+
+            if log_weight_scale is None:
+                reg_scale = main_scale
+            else:
+                reg_scale = torch.as_tensor(log_weight_scale, device=device, dtype=dtype)
+                if reg_scale.ndim != 0:
+                    raise ValueError("daro_log_weight_scale must be a scalar")
+                if not torch.isfinite(reg_scale) or float(reg_scale.detach().item()) < 0.0:
+                    raise ValueError(f"daro_log_weight_scale must be non-negative, got {log_weight_scale!r}")
+
+            total_loss = (loss_main / main_scale) + (loss_reg * (reg_scale / main_scale))
 
         if self._debug_enabled():
             preview_n = min(self._debug_max_rows(), int(loss_per_token.shape[0]))

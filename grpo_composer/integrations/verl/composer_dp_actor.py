@@ -573,6 +573,7 @@ else:
 
                 for _ in range(self.config.ppo_epochs):
                     for batch_idx, mini_batch in enumerate(mini_batches):
+                        mini_batch_rows = len(mini_batch)
                         if daro_enabled and os.environ.get("GRPO_COMPOSER_DEBUG") == "1" and batch_idx == 0:
                             data_uid = None
                             if "uid" in data.non_tensor_batch:
@@ -928,6 +929,8 @@ else:
                                 mu_id_row = model_inputs.get("daro_mu_id_row", None)
                                 inv_group_tokens_row = model_inputs.get("daro_inv_group_tokens_row", None)
                                 active_mu_ids = mini_active_mu_ids_tensor
+                                daro_main_loss_scale = float(loss_scale_factor)
+                                daro_log_weight_scale = float(response_mask.shape[0]) / float(max(1, mini_batch_rows))
 
                                 if not isinstance(mu_id_row, torch.Tensor):
                                     raise ValueError(
@@ -976,6 +979,10 @@ else:
                                 loss_extra_kwargs["composer_daro_inv_group_tokens_row"] = inv_group_tokens_row
                                 loss_extra_kwargs["daro_active_mu_ids"] = active_mu_ids
                                 loss_extra_kwargs["composer_daro_active_mu_ids"] = active_mu_ids
+                                loss_extra_kwargs["daro_main_loss_scale"] = daro_main_loss_scale
+                                loss_extra_kwargs["composer_daro_main_loss_scale"] = daro_main_loss_scale
+                                loss_extra_kwargs["daro_log_weight_scale"] = daro_log_weight_scale
+                                loss_extra_kwargs["composer_daro_log_weight_scale"] = daro_log_weight_scale
                                 if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
                                     preview_n = min(8, int(mu_id_row.shape[0]))
                                     print(
@@ -983,6 +990,8 @@ else:
                                         f"micro_idx={micro_debug_idx} "
                                         f"B_micro={int(response_mask.shape[0])} "
                                         f"active_mu_ids={active_mu_ids.detach().cpu().tolist()} "
+                                        f"main_scale={daro_main_loss_scale:.6f} "
+                                        f"reg_scale={daro_log_weight_scale:.6f} "
                                         f"mu_id_row[:{preview_n}]={mu_id_row[:preview_n].detach().cpu().tolist()} "
                                         f"inv_N_row[:{preview_n}]={inv_group_tokens_row[:preview_n].detach().cpu().tolist()}"
                                     )

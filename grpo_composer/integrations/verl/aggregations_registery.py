@@ -215,6 +215,10 @@ def agg_difficulty_weighted(loss_mat, mask, config, **kwargs):
         mu_id_row=mu_id_row,
         inv_group_tokens_row=inv_group_tokens_row,
         active_mu_ids=active_mu_ids,
+        daro_main_loss_scale=kwargs.get("daro_main_loss_scale"),
+        composer_daro_main_loss_scale=kwargs.get("composer_daro_main_loss_scale"),
+        daro_log_weight_scale=kwargs.get("daro_log_weight_scale"),
+        composer_daro_log_weight_scale=kwargs.get("composer_daro_log_weight_scale"),
     )
 
 
