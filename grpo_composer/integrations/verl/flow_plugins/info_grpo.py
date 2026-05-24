@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from verl.utils.model import compute_position_id_with_mask
 
 from ..trainer import FlowPlugin
 
@@ -117,6 +118,15 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
 
     batch.batch["input_ids"] = new_input_ids
     batch.batch["attention_mask"] = new_attention_mask
+    if "position_ids" in batch.batch:
+        position_ids = batch.batch["position_ids"]
+        new_position_ids = compute_position_id_with_mask(new_attention_mask).to(
+            device=position_ids.device,
+            dtype=position_ids.dtype,
+        )
+        if position_ids.dim() == 3:
+            new_position_ids = new_position_ids.unsqueeze(1).expand(-1, position_ids.shape[1], -1)
+        batch.batch["position_ids"] = new_position_ids
 
     info_is_augmented: list[bool] = []
     info_latent_id: list[int] = []
@@ -129,7 +139,7 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
     non_tensor_batch = getattr(batch, "non_tensor_batch", None)
     if non_tensor_batch is not None:
         non_tensor_batch["info_is_augmented"] = np.asarray(info_is_augmented, dtype=bool)
-        non_tensor_batch["info_latent_id"] = np.asarray(info_latent_id, dtype=object)
+        non_tensor_batch["info_latent_id"] = np.asarray(info_latent_id, dtype=np.int64)
 
     batch.meta_info["info_num_latents"] = num_latents
     return batch
