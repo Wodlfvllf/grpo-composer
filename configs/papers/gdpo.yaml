@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # GDPO — Group reward-Decoupled Normalization Policy Optimization
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://arxiv.org/abs/2601.05242
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. Decoupled advantage: normalize EACH reward separately, THEN sum
@@ -10,32 +10,53 @@
 #   4. Optional conditioned rewards: r_k = 0 if r_l < threshold
 #
 # Pipeline:
-#   Raw rewards (B, G, K) → MultiRewardProcessor → scalar rewards (B, G)
-#   OR: DecoupledAdvantageFunction directly on (B, G, K) multi-rewards
+#   gdpo_math scorer exposes correctness; multi_reward transform adds
+#   conditioned length; decoupled_grpo normalizes each reward channel, sums,
+#   then batch-normalizes across all prompt/rollout rows.
 #
 # Components:
 #   Advantage:   DecoupledAdvantageFunction (GDPO-specific)
-#   Reward:      MultiRewardProcessor (GDPO-specific, handles conditioning)
-#   Clipping:    Symmetric (base GRPO)
+#   Reward:      gdpo_math scorer + multi_reward transform
+#   Clipping:    DAPO-style asymmetric clip for math-reasoning paper setting
 #   Aggregation: Token mean (base GRPO)
-#   KL:          Standard KL (base GRPO)
+#   KL:          No composer KL regularizer in this compute-scaled recipe
 
 algorithm:
   adv_estimator: decoupled_grpo
+  filter_groups:
+    enable: true
+    metric: seq_reward
+    max_num_gen_batches: 8
+
+custom_reward_function:
+  path: grpo_composer/rewards/gdpo_math.py
+  name: compute_score
+  reward_kwargs:
+    tol: 1e-3
+
 actor_rollout_ref:
   actor:
     policy_loss:
       loss_mode: composer
   rollout:
+    # Paper math setting uses n=16; this is compute-scaled unless overridden.
     n: 4
 composer:
   clip_ratio: 0.2
-  clip_mode: symmetric
+  clip_mode: asymmetric
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
   agg_mode: token_mean
-  regularizer: kl
-  reg_coef: 0.01
+  regularizer: none
+  reg_coef: 0.0
   composer_reward_pipeline:
   - multi_reward
+  multi_reward_source: gdpo_math
+  multi_reward_names: [correctness, conditioned_length]
+  multi_reward_weights: [1.0, 1.0]
+  multi_reward_use_batch_norm: true
+  gdpo_length_limit: 4000
+  condition_length_on_correctness: true
 
 trainer:
   balance_batch: false

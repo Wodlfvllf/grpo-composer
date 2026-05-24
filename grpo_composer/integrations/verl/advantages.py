@@ -278,21 +278,33 @@ def compute_decoupled_advantage(
         else:
             seq_multi = multi_rewards
 
-        fn = DecoupledAdvantageFunction(eps=epsilon)
+        raw_weights = _config_get(config, "multi_reward_weights", None)
+        weights = None
+        if raw_weights is not None:
+            weights = torch.as_tensor(raw_weights, device=seq_multi.device, dtype=seq_multi.dtype)
+            if weights.ndim != 1 or weights.shape[0] != seq_multi.shape[-1]:
+                raise ValueError(
+                    "multi_reward_weights must be a 1D list/tensor with one weight per reward channel, "
+                    f"got shape {tuple(weights.shape)} for K={seq_multi.shape[-1]}"
+                )
+
         sequence_adv = torch.zeros_like(scores)
         for indices in group_indices.values():
             idx = torch.tensor(indices, device=scores.device, dtype=torch.long)
-            group_multi = seq_multi[idx].unsqueeze(0)
-            group_adv = fn.compute_advantages(group_multi)
-            if group_adv.ndim != 2 or group_adv.shape[0] != 1:
-                raise ValueError(
-                    f"DecoupledAdvantageFunction returned invalid shape {tuple(group_adv.shape)}"
-                )
-            if group_adv.shape[1] != len(indices):
-                raise ValueError(
-                    f"DecoupledAdvantageFunction returned group size {group_adv.shape[1]}, expected {len(indices)}"
-                )
-            sequence_adv[idx] = group_adv.squeeze(0)
+            group_multi = seq_multi[idx]
+            group_means = group_multi.mean(dim=0, keepdim=True)
+            group_stds = group_multi.std(dim=0, keepdim=True)
+            normalized = (group_multi - group_means) / (group_stds + epsilon)
+            if weights is not None:
+                group_adv = (normalized * weights).sum(dim=-1)
+            else:
+                group_adv = normalized.sum(dim=-1)
+            sequence_adv[idx] = group_adv
+
+        if bool(_config_get(config, "multi_reward_use_batch_norm", True)):
+            batch_mean = sequence_adv.mean()
+            batch_std = sequence_adv.std()
+            sequence_adv = (sequence_adv - batch_mean) / (batch_std + epsilon)
 
     return _broadcast_sequence_advantages(sequence_adv, response_mask)
 

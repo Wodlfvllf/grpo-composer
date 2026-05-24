@@ -1,7 +1,16 @@
 # ──────────────────────────────────────────────────────
 # GAPO — Group-Aware Policy Optimization
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://arxiv.org/abs/2511.12596
 # ──────────────────────────────────────────────────────
+# STATUS: DISABLED / NOT PAPER-RUNNABLE
+#
+# GAPO requires a per-prompt finite valid output set V, e.g. prompts of the form
+# "pick exactly one item from [v1, ..., vL]" with valid_items stored in the
+# dataset. Standard math/code datasets do not provide this object, and deriving
+# V from positive rollouts is not paper-faithful. Keep this recipe as a method
+# placeholder until a GAPO list-selection dataset + selected-item reward scorer
+# are added.
+#
 # Key changes from base GRPO:
 #   NONE in the policy optimization pipeline.
 #

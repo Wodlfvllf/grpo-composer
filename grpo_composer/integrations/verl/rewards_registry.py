@@ -11,7 +11,6 @@ import numpy as np
 import torch
 
 from grpo_composer.core.rewards.length_dependent import LengthDependentRewardCalculator
-from grpo_composer.core.rewards.multi_reward import MultiRewardProcessor, RewardConfig
 from grpo_composer.core.rewards.posterior_composite import PosteriorCompositeRewardCalculator
 from grpo_composer.core.rewards.rank_enhanced import RankEnhancedRewardCalculator
 from grpo_composer.core.rewards.rts_based import RTSRewardCalculator
@@ -425,23 +424,32 @@ def _apply_multi_reward_transform(data: Any, config: Any) -> None:
     multi_rewards = _maybe_get(data, "composer_multi_rewards")
     if multi_rewards is None:
         multi_rewards = _maybe_get(data, "multi_rewards")
-    
-    response_mask = data.batch["response_mask"]
-    
-    # [SMOKE TEST MOCK] If no multi-rewards were passed from the driver, synthesize a mock (B, 2) tensor!
-    if multi_rewards is None:
-        if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
-            print("🧮 [DEBUG] GDPO: No multi_rewards found. Synthesizing mock (B, 2) multi-rewards for smoke test!")
-        
-        token_level_rewards = data.batch["token_level_rewards"]
-        sequence_rewards = _sequence_rewards_from_token(token_level_rewards, response_mask)
-        sequence_correctness = _resolve_sequence_correctness(data, sequence_rewards)
-        
-        # Accuracy is dim 0. Let's make a dummy "Format" reward for dim 1 (randomly -1 or 1)
-        mock_format_rewards = torch.where(torch.rand_like(sequence_correctness) > 0.5, 1.0, -1.0)
-        
-        multi_rewards = torch.stack([sequence_correctness, mock_format_rewards], dim=1)
 
+    response_mask = data.batch["response_mask"]
+
+    if multi_rewards is None:
+        source = str(_cfg_get(config, "multi_reward_source", "")).strip().lower()
+        if source in {"math_correctness_length", "gdpo_math"}:
+            token_level_rewards = data.batch["token_level_rewards"]
+            sequence_rewards = _sequence_rewards_from_token(token_level_rewards, response_mask)
+            sequence_correctness = _resolve_sequence_correctness(data, sequence_rewards)
+            response_lengths = response_mask.sum(dim=-1).to(dtype=sequence_rewards.dtype)
+            length_limit = float(_cfg_get(config, "gdpo_length_limit", _cfg_get(config, "length_limit", 4000)))
+            raw_length_reward = (response_lengths <= length_limit).to(dtype=sequence_rewards.dtype)
+            if bool(_cfg_get(config, "condition_length_on_correctness", True)):
+                length_reward = raw_length_reward * sequence_correctness
+            else:
+                length_reward = raw_length_reward
+            multi_rewards = torch.stack([sequence_correctness, length_reward], dim=1)
+            _set_batch_tensor(data, "gdpo_correctness_reward", sequence_correctness)
+            _set_batch_tensor(data, "gdpo_length_reward", length_reward)
+            _set_batch_tensor(data, "gdpo_raw_length_reward", raw_length_reward)
+            _set_batch_tensor(data, "gdpo_response_length", response_lengths)
+        else:
+            raise ValueError(
+                "composer.reward_pipeline includes 'multi_reward', but no composer_multi_rewards/multi_rewards "
+                "were found. Provide real reward channels or set a real composer.multi_reward_source such as gdpo_math."
+            )
 
     if isinstance(multi_rewards, np.ndarray):
         multi_rewards = torch.from_numpy(multi_rewards)
@@ -467,19 +475,8 @@ def _apply_multi_reward_transform(data: Any, config: Any) -> None:
     if len(weights) != num_rewards:
         raise ValueError(f"multi_reward_weights length {len(weights)} must match reward dims {num_rewards}")
 
-    reward_configs = [RewardConfig(name=f"reward_{i}", weight=float(weights[i])) for i in range(num_rewards)]
-    processor = MultiRewardProcessor(
-        reward_configs=reward_configs,
-        use_batch_norm=bool(_cfg_get(config, "multi_reward_use_batch_norm", True)),
-    )
-
-    groups = _get_uid_groups(data, multi_seq.shape[0])
-    sequence_rewards = torch.zeros(multi_seq.shape[0], device=multi_seq.device, dtype=multi_seq.dtype)
-    for indices in groups.values():
-        idx = torch.tensor(indices, device=multi_seq.device, dtype=torch.long)
-        group_multi = multi_seq[idx].unsqueeze(0)
-        processed = processor.compute_rewards(group_multi).squeeze(0)
-        sequence_rewards[idx] = processed
+    weights_tensor = torch.tensor(weights, device=multi_seq.device, dtype=multi_seq.dtype)
+    sequence_rewards = (multi_seq * weights_tensor.view(1, -1)).sum(dim=1)
 
     _set_batch_tensor(data, "composer_multi_rewards", multi_seq)
     _write_sequence_rewards_as_token_rewards(data, sequence_rewards)
