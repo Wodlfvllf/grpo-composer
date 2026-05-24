@@ -185,12 +185,17 @@ def compute_composer_loss(
 
     # scalar — regularization term (e.g. KL divergence)
     reg_term_value = torch.tensor(0.0, device=log_prob.device)
+    reg_metrics: dict[str, Any] = {}
     if reg_name != "none" and reg_coef > 0:
         reg_fn = REG_REGISTRY.get(reg_name)
         if reg_fn is None:
             raise ValueError(f"Unknown regularizer: {reg_name}. Options: {list(REG_REGISTRY.keys())}")
         reg_kwargs = {k: v for k, v in runtime_context.items() if k not in ("log_prob", "old_log_prob", "response_mask", "config")}
-        reg_term_value = reg_fn(log_prob, old_log_prob, response_mask, config, **reg_kwargs)
+        reg_result = reg_fn(log_prob, old_log_prob, response_mask, config, **reg_kwargs)
+        if isinstance(reg_result, tuple):
+            reg_term_value, reg_metrics = reg_result
+        else:
+            reg_term_value = reg_result
         # scalar — final loss = pg_loss + β · reg_term
         pg_loss = pg_loss + reg_coef * reg_term_value
 
@@ -204,6 +209,7 @@ def compute_composer_loss(
     }
     if sequence_rewards is not None:
         metrics["actor/sequence_reward_mean"] = sequence_rewards.mean().detach().item()
+    metrics.update(reg_metrics)
 
     group_learnable_module = runtime_context.get("composer_group_learnable_module")
     if group_learnable_module is not None:

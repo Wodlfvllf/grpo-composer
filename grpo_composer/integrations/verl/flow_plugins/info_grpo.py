@@ -13,12 +13,23 @@ import os
 import random
 from typing import Any
 
+import numpy as np
 import torch
 
 from ..trainer import FlowPlugin
 
 
-def _inject_latent_seeds(batch: Any, tokenizer: Any) -> Any:
+def _coerce_positive_int(value: Any, default: int, name: str) -> int:
+    try:
+        parsed = int(value)
+    except Exception as exc:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from exc
+    if parsed <= 0:
+        raise ValueError(f"{name} must be positive, got {parsed}")
+    return parsed
+
+
+def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any] | None = None) -> Any:
     """Append a tokenized latent seed to the second half of each prompt's rollouts.
 
     ``batch`` is a veRL ``DataProto`` carrying ``input_ids`` /
@@ -40,19 +51,32 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any) -> Any:
 
     B_total = input_ids.shape[0]
     G_total = batch.meta_info.get("rollout_n", None)
-    if G_total is None or G_total <= 1:
+    if G_total is None:
         return batch
+    G_total = _coerce_positive_int(G_total, default=1, name="rollout_n")
+    if G_total <= 1:
+        return batch
+    if G_total % 2 != 0:
+        raise ValueError("Info-GRPO requires rollout_n to be even: total original + augmented trajectories")
 
     G = G_total // 2
     B = B_total // G_total
+    if B * G_total != B_total:
+        raise ValueError(f"Info-GRPO batch size {B_total} must be divisible by rollout_n={G_total}")
+
+    composer_cfg = composer_cfg or {}
+    num_latents = _coerce_positive_int(composer_cfg.get("info_num_latents", 10), default=10, name="info_num_latents")
+    seed_template = str(composer_cfg.get("info_seed_template", "\nLatent Seed: {z}"))
 
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
     seed_tokens_list: list[list[int]] = []
+    latent_ids: list[int] = []
     max_add_len = 0
     for _ in range(B):
-        z = random.randint(0, 1000)
-        seed_str = f"\nLatent Seed: {z}"
+        z = random.randrange(num_latents)
+        latent_ids.append(z)
+        seed_str = seed_template.format(z=z)
         encoded = tokenizer.encode(seed_str, add_special_tokens=False)
         seed_tokens_list.append(encoded)
         max_add_len = max(max_add_len, len(encoded))
@@ -93,6 +117,21 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any) -> Any:
 
     batch.batch["input_ids"] = new_input_ids
     batch.batch["attention_mask"] = new_attention_mask
+
+    info_is_augmented: list[bool] = []
+    info_latent_id: list[int] = []
+    for b in range(B):
+        for g in range(G_total):
+            is_augmented = g >= G
+            info_is_augmented.append(is_augmented)
+            info_latent_id.append(latent_ids[b] if is_augmented else -1)
+
+    non_tensor_batch = getattr(batch, "non_tensor_batch", None)
+    if non_tensor_batch is not None:
+        non_tensor_batch["info_is_augmented"] = np.asarray(info_is_augmented, dtype=bool)
+        non_tensor_batch["info_latent_id"] = np.asarray(info_latent_id, dtype=object)
+
+    batch.meta_info["info_num_latents"] = num_latents
     return batch
 
 
@@ -101,6 +140,7 @@ class InfoGRPOFlowPlugin(FlowPlugin):
 
     def configure(self, trainer) -> None:
         self._tokenizer = trainer.tokenizer
+        self._composer_cfg = getattr(trainer, "composer_config_dict", {}) or {}
 
     def before_generate(self, trainer, batch):
-        return _inject_latent_seeds(batch, self._tokenizer)
+        return _inject_latent_seeds(batch, self._tokenizer, self._composer_cfg)

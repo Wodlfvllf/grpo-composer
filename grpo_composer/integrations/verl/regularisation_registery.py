@@ -143,7 +143,8 @@ def reg_preference(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
     alpha = _config_get(config, "info_alpha", 1.0)
-    regularizer = MutualInformationRegularizer(alpha=alpha)
+    detach_ori_entropy = str(_config_get(config, "info_detach_ori_entropy", True)).lower() not in {"0", "false", "no", "off"}
+    regularizer = MutualInformationRegularizer(alpha=alpha, detach_ori_entropy=detach_ori_entropy)
 
     # Info-GRPO Dynamic Hook Path:
     # If we are using the info_grpo hook, log_prob contains 2G sequences per prompt.
@@ -154,6 +155,11 @@ def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
     if is_info_grpo:
         # Get the total group size (e.g. 8)
         G_total = int(kwargs.get("rollout_n", kwargs.get("n", 8))) # Passed via loss_extra_kwargs
+        if G_total <= 1 or G_total % 2 != 0:
+            raise ValueError(
+                "regularizer='mutual_info' requires even rollout.n > 1: "
+                f"total original + augmented trajectories, got {G_total}"
+            )
         
         # log_prob shape: (B_micro, T)
         # Because veRL uses interleave=True, the B_micro dimension is naturally grouped by prompt.
@@ -198,6 +204,7 @@ def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
         mask=active_response_mask,
         log_probs_aug=log_probs_aug,
         mask_aug=mask_aug,
+        return_metrics=True,
     )
 
 

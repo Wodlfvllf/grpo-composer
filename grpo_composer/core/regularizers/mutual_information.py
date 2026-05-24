@@ -48,9 +48,11 @@ class MutualInformationRegularizer(Regularizer):
     def __init__(
         self,
         alpha: float = 1.0,  # Weight for unconditional entropy
+        detach_ori_entropy: bool = True,
     ):
         super().__init__()
         self.alpha = alpha
+        self.detach_ori_entropy = detach_ori_entropy
         
     def compute_regularization(
         self,
@@ -87,7 +89,9 @@ class MutualInformationRegularizer(Regularizer):
         # ---- Unconditional entropy (control term, detached) ----
         token_count = mask.sum(dim=-1) + 1e-8
         H_ori = - (log_probs * mask).sum(dim=-1) / token_count
-        H_ori = H_ori.mean().detach()   # stop-gradient
+        H_ori = H_ori.mean()
+        if self.detach_ori_entropy:
+            H_ori = H_ori.detach()
 
         # ---- Conditional entropy (dominant term) ----
         token_count_aug = mask_aug.sum(dim=-1) + 1e-8
@@ -96,5 +100,13 @@ class MutualInformationRegularizer(Regularizer):
 
         # ---- MI regularizer loss ----
         reg_loss = - (self.alpha * H_ori - H_aug)
+
+        if kwargs.get("return_metrics", False):
+            metrics = {
+                "actor/info_h_ori": H_ori.detach().item(),
+                "actor/info_h_aug": H_aug.detach().item(),
+                "actor/info_mi_surrogate": (self.alpha * H_ori.detach() - H_aug.detach()).item(),
+            }
+            return reg_loss, metrics
 
         return reg_loss

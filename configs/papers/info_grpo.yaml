@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # Info-GRPO — Correlation-Based Gradient Shaping
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://openreview.net/forum?id=d5qElNtXS5
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. Replaces KL regularizer with correlation-aware MI regularizer:
@@ -23,16 +23,23 @@
 #   Regularizer:   Mutual Information (Info-GRPO specific!)
 #                  → core/regularizers/mutual_information.py
 #
-# Note: Training loop must inject augmented log-probs into config:
-#   config._composer_log_probs_aug = log_probs from T_aug
-#   config._composer_mask_aug = mask for T_aug
+# Runtime contract:
+#   actor_rollout_ref.rollout.n is the TOTAL group size, split as:
+#     first  n/2 rows per prompt → T_ori
+#     second n/2 rows per prompt → T_aug conditioned on latent z
+#   The trainer injects rollout_n before InfoGRPOFlowPlugin.before_generate.
+#   The mutual-info regularizer then reshapes actor microbatches by rollout_n.
 
 algorithm:
   adv_estimator: grpo
 actor_rollout_ref:
   rollout:
-    n: 4
+    # Paper discussion reports G=16 samples per prompt. Keep this compute-scaled
+    # at 8 total rollouts: 4 original + 4 latent-conditioned augmented.
+    n: 8
   actor:
+    use_dynamic_bsz: false
+    shuffle: false
     ppo_micro_batch_size_per_gpu: 8
     policy_loss:
       loss_mode: composer
@@ -42,6 +49,11 @@ composer:
   agg_mode: token_mean
   regularizer: mutual_info
   info_alpha: 1.0
+  # Stop-gradient on H(T_ori) keeps the unstable marginal-entropy term as an
+  # anchor while the stable conditional-entropy term supplies the gradient.
+  info_detach_ori_entropy: true
+  info_num_latents: 10
+  info_seed_template: "\nLatent Seed: {z}"
   reg_coef: 0.1
   composer_flow: info_grpo
 

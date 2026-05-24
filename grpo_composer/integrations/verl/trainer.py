@@ -798,7 +798,8 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
         composer_cfg = getattr(self, "composer_config_dict", {})
         regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
         agg_mode = str(_cfg_get(composer_cfg, "agg_mode", "token_mean")).lower()
-        return regularizer == "preference" or agg_mode == "difficulty_weighted"
+        flow = str(_cfg_get(composer_cfg, "composer_flow", _cfg_get(composer_cfg, "flow", "default"))).lower()
+        return regularizer in {"preference", "mutual_info"} or agg_mode == "difficulty_weighted" or flow == "info_grpo"
 
     def _rollout_n(self) -> int:
         rollout_n = _cfg_get_nested(self.config, ("actor_rollout_ref", "rollout", "n"), 1)
@@ -817,11 +818,18 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
         actor_cfg = self.config.actor_rollout_ref.actor
         rollout_n = self._rollout_n()
         errors: list[str] = []
+        composer_cfg = getattr(self, "composer_config_dict", {})
+        regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
+        flow = str(_cfg_get(composer_cfg, "composer_flow", _cfg_get(composer_cfg, "flow", "default"))).lower()
+        grouped_label = "Info-GRPO" if regularizer == "mutual_info" or flow == "info_grpo" else "grouped rollout"
+
+        if (regularizer == "mutual_info" or flow == "info_grpo") and rollout_n % 2 != 0:
+            errors.append("Info-GRPO requires actor_rollout_ref.rollout.n to be even: total original + augmented trajectories")
 
         if bool(_cfg_get(actor_cfg, "use_dynamic_bsz", False)):
-            errors.append("actor.use_dynamic_bsz must be false for grouped AMIR/preference updates")
+            errors.append(f"actor.use_dynamic_bsz must be false for {grouped_label} updates")
         if bool(_cfg_get(actor_cfg, "shuffle", False)):
-            errors.append("actor.shuffle must be false for grouped AMIR/preference updates")
+            errors.append(f"actor.shuffle must be false for {grouped_label} updates")
 
         deprecated_micro = _cfg_get(actor_cfg, "ppo_micro_batch_size", None)
         micro = _cfg_get(actor_cfg, "ppo_micro_batch_size_per_gpu", None)
@@ -831,7 +839,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                 "set actor.ppo_micro_batch_size_per_gpu explicitly"
             )
         if micro is None:
-            errors.append("actor.ppo_micro_batch_size_per_gpu must be set for grouped AMIR/preference updates")
+            errors.append(f"actor.ppo_micro_batch_size_per_gpu must be set for {grouped_label} updates")
         else:
             try:
                 micro = int(micro)
@@ -893,7 +901,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
 
         rollout_n = self._rollout_n()
         if uid is None:
-            errors.append("uid is required for grouped AMIR/preference updates")
+            errors.append("uid is required for grouped rollout updates")
             return
 
         if isinstance(uid, torch.Tensor):
@@ -1135,6 +1143,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                         # pass global_steps to trace
                         gen_batch.meta_info["global_steps"] = self.global_steps
                         gen_batch_output = gen_batch.repeat(repeat_times=rollout_n, interleave=True)
+                        gen_batch_output.meta_info["rollout_n"] = rollout_n
 
                         # generate a batch
                         with marked_timer("gen", timing_raw, color="red"):
