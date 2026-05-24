@@ -1,0 +1,56 @@
+# ──────────────────────────────────────────────────────
+# DRA-Dr.GRPO — DRA reward shaping with Dr.GRPO unbiased optimizer
+# Paper: https://arxiv.org/abs/2505.09655
+# ──────────────────────────────────────────────────────
+# The paper's strongest reported setting combines DRA with Dr.GRPO:
+#   1. DRA diversity-aware scalar reward reweighting.
+#   2. No response-length normalization in policy loss.
+#   3. No per-question std normalization in advantage.
+#   4. No KL penalty.
+
+algorithm:
+  adv_estimator: unbiased_grpo
+  norm_adv_by_std_in_grpo: false
+  use_kl_in_reward: false
+
+custom_reward_function:
+  path: grpo_composer/rewards/dra_math.py
+  name: compute_score
+  reward_kwargs:
+    reward_components:
+      format: 1.0
+      cosine: 2.0
+    format_mode: think_close
+    cosine_min_value_wrong: -1.0
+    cosine_max_value_wrong: -0.5
+    cosine_min_value_correct: 0.5
+    cosine_max_value_correct: 1.0
+    cosine_max_len: 3584
+
+actor_rollout_ref:
+  rollout:
+    n: 4
+  actor:
+    use_kl_loss: false
+    kl_loss_coef: 0.0
+    policy_loss:
+      loss_mode: composer
+
+composer:
+  clip_ratio: 0.2
+  clip_mode: symmetric
+  agg_mode: token_sum
+  regularizer: none
+  reg_coef: 0.0
+  reward_pipeline: ["diversity_adjusted"]
+  diversity_reward_source: score
+  diversity_embedding_source: sentence_encoder
+  diversity_embedding_model: jinaai/jina-embeddings-v2-small-en
+  diversity_embedding_backend: auto
+  diversity_embedding_batch_size: 32
+  diversity_embedding_max_length: 3584
+  diversity_trust_remote_code: true
+  diversity_epsilon: 1e-6
+
+trainer:
+  balance_batch: false

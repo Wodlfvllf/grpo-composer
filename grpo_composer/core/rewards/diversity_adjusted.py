@@ -4,7 +4,7 @@ Diversity Adjusted Reward Calculator (DRA-GRPO)
 Implements Diversity-aware Reward Adjustment using Submodular Mutual Information.
 
 Formula:
-    R'(q, o_i) = R(q, o_i) * (1 - SMI({o_i}, C \\ {o_i}))
+        R'(q, o_i) = R(q, o_i) / (1 + SMI({o_i}, C \\ {o_i}))
 
 Where SMI is computed as the sum of cosine similarities to other completions:
     SMI({o_i}, C \\ {o_i}) = Σ_{j ≠ i} cos_sim(embedding_i, embedding_j)
@@ -78,9 +78,12 @@ class DiversityAdjustedRewardCalculator(RewardCalculator):
         Returns:
             adjusted_rewards: (B, G)
         """
+        adjusted_rewards, _, _ = self.compute_adjustment()
+        return adjusted_rewards
+
+        def compute_adjustment(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return adjusted rewards, diversity weights, and SMI scores."""
         smi_scores = self._calculate_smi()
-
-        # ---- Core formula (paper EXACT) ----
-        multiplier = 1.0 / (1.0 + smi_scores + self.epsilon)
-
-        return self.rewards * multiplier
+        diversity_weights = 1.0 / (1.0 + smi_scores + self.epsilon)
+        adjusted_rewards = self.rewards * diversity_weights
+        return adjusted_rewards, diversity_weights, smi_scores

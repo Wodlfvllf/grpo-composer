@@ -325,10 +325,18 @@ def _parse_reward_pipeline(config: Any) -> list[str]:
 
 
 def _reward_pipeline_requires_hidden_states(config: Any) -> bool:
-    return "diversity_adjusted" in set(_parse_reward_pipeline(config))
+    if "diversity_adjusted" not in set(_parse_reward_pipeline(config)):
+        return False
+    nested = _cfg_get(config, "composer", None)
+    embedding_source = _cfg_get(
+        config,
+        "diversity_embedding_source",
+        _cfg_get(nested, "diversity_embedding_source", "actor_hidden"),
+    )
+    return str(embedding_source).strip().lower() in {"actor_hidden", "hidden_states"}
 
 
-def _apply_reward_pipeline(data: Any, config: Any) -> Any:
+def _apply_reward_pipeline(data: Any, config: Any, tokenizer: Any = None) -> Any:
     pipeline = _parse_reward_pipeline(config)
     
     if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
@@ -344,8 +352,11 @@ def _apply_reward_pipeline(data: Any, config: Any) -> Any:
             
         if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
             print(f"🛠️ [DEBUG] Executing Reward Transform: {transform_name}")
-            
-        transform(data, config)
+
+        if transform_name == "diversity_adjusted":
+            transform(data, config, tokenizer=tokenizer)
+        else:
+            transform(data, config)
     return data
 
 
@@ -567,7 +578,7 @@ def composer_compute_advantage(
             debug=os.environ.get("GRPO_COMPOSER_DEBUG") == "1",
         )
     
-    data = _apply_reward_pipeline(data, config)
+    data = _apply_reward_pipeline(data, config, tokenizer=tokenizer)
     _inject_standard_composer_context(data)
 
     if adv_estimator == AdvantageEstimator.GAE:

@@ -1,24 +1,41 @@
 # ──────────────────────────────────────────────────────
-# DRA-GRPO — Diversity-Reward Adjusted GRPO
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# DRA-GRPO — Diversity-aware Reward Adjustment for GRPO
+# Paper: https://arxiv.org/abs/2505.09655
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
-#   1. Diversity-adjusted reward: R'(q, o_i) = R(q, o_i) * (1 - SMI)
-#      where SMI measures pairwise similarity within a group
-#   2. Penalizes redundant responses that merely replicate others
+#   1. Weighted math reward stack: format + accuracy/cosine correctness.
+#   2. Diversity-adjusted reward: R'(q, o_i) = R(q, o_i) / (1 + SMI_i)
+#      where SMI_i is the groupwise semantic-density row sum excluding self.
+#   3. Penalizes redundant responses that merely replicate others.
 #
 # Components:
 #   Advantage:     Standard GRPO (base)
 #   Clipping:      Symmetric (base)
 #   Aggregation:   Token mean (base)
 #   Regularizer:   KL (base)
-#   Reward:        DiversityAdjustedRewardCalculator (via reward_pipeline)
+#   Reward:        DRA math scorer + DiversityAdjustedRewardCalculator
 #
 # Note: Diversity reward calculation requires pairwise similarity
 #       computation at rollout time — handled by training loop.
 
 algorithm:
   adv_estimator: grpo
+
+custom_reward_function:
+  path: grpo_composer/rewards/dra_math.py
+  name: compute_score
+  reward_kwargs:
+    # Paper-style default: format reward plus cosine-scaled correctness.
+    reward_components:
+      format: 1.0
+      cosine: 2.0
+    format_mode: think_close
+    cosine_min_value_wrong: -1.0
+    cosine_max_value_wrong: -0.5
+    cosine_min_value_correct: 0.5
+    cosine_max_value_correct: 1.0
+    cosine_max_len: 3584
+
 actor_rollout_ref:
   rollout:
     # DRA-GRPO needs >1 completions per prompt to compute pairwise similarity.
@@ -33,6 +50,16 @@ composer:
   regularizer: kl
   reg_coef: 0.01
   reward_pipeline: ["diversity_adjusted"]
+  # DRA should reweight the full scalar reward stack, not just binary correctness.
+  diversity_reward_source: score
+  # Paper-faithful path: use a frozen semantic encoder over decoded completions.
+  # Set to actor_hidden for the cheaper approximation using policy hidden states.
+  diversity_embedding_source: sentence_encoder
+  diversity_embedding_model: jinaai/jina-embeddings-v2-small-en
+  diversity_embedding_backend: auto
+  diversity_embedding_batch_size: 32
+  diversity_embedding_max_length: 3584
+  diversity_trust_remote_code: true
   diversity_epsilon: 1e-6
 
 trainer:

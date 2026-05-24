@@ -20,6 +20,9 @@ from grpo_composer.core.rewards.unlikeliness import UnlikelinessRewardCalculator
 from .utils import _cfg_get
 
 
+_SENTENCE_ENCODER_CACHE: dict[tuple[str, str, str, bool], Any] = {}
+
+
 def _maybe_get(data: Any, key: str):
     if hasattr(data, "batch") and key in data.batch.keys():
         return data.batch[key]
@@ -73,6 +76,175 @@ def _write_sequence_rewards_as_token_rewards(data: Any, sequence_rewards: torch.
     token_level_rewards = sequence_rewards.unsqueeze(-1) * response_mask / lengths.unsqueeze(-1)
     _set_batch_tensor(data, "token_level_rewards", token_level_rewards)
     _set_batch_tensor(data, "composer_sequence_rewards", sequence_rewards)
+
+
+def _to_sequence_tensor(value: Any, *, device: torch.device, dtype: torch.dtype, name: str) -> torch.Tensor:
+    if isinstance(value, np.ndarray):
+        value = torch.from_numpy(value)
+    if not isinstance(value, torch.Tensor):
+        raise ValueError(f"{name} must be torch.Tensor/np.ndarray, got {type(value)}")
+    if value.ndim == 2 and value.shape[-1] == 1:
+        value = value.squeeze(-1)
+    if value.ndim != 1:
+        raise ValueError(f"{name} must be a sequence tensor [B], got {tuple(value.shape)}")
+    return value.to(device=device, dtype=dtype)
+
+
+def _resolve_dra_reward_source(data: Any, sequence_rewards: torch.Tensor, config: Any) -> torch.Tensor:
+    source = str(_cfg_get(config, "diversity_reward_source", "score")).strip().lower()
+    aliases = {
+        "score": "score",
+        "sequence": "score",
+        "sequence_reward": "score",
+        "reward": "score",
+        "correctness": "correctness",
+        "accuracy": "dra_accuracy_reward",
+        "format": "dra_format_reward",
+        "cosine": "dra_cosine_reward",
+    }
+    resolved = aliases.get(source, source)
+
+    if resolved == "score":
+        return sequence_rewards
+    if resolved == "correctness":
+        return _resolve_sequence_correctness(data, sequence_rewards).to(dtype=sequence_rewards.dtype)
+
+    value = _maybe_get(data, resolved)
+    if value is None:
+        composer_key = f"composer_{resolved}"
+        value = _maybe_get(data, composer_key)
+    if value is None:
+        raise ValueError(
+            f"DRA diversity_reward_source={source!r} resolved to {resolved!r}, but no matching reward extra info was found."
+        )
+    tensor = _to_sequence_tensor(value, device=sequence_rewards.device, dtype=sequence_rewards.dtype, name=resolved)
+    if tensor.shape[0] != sequence_rewards.shape[0]:
+        raise ValueError(
+            f"DRA reward source {resolved!r} length mismatch: {tensor.shape[0]} vs {sequence_rewards.shape[0]}"
+        )
+    return tensor
+
+
+def _decode_response_texts(data: Any, tokenizer: Any) -> list[str]:
+    if tokenizer is None:
+        raise ValueError("diversity_embedding_source='sentence_encoder' requires tokenizer for response decoding")
+    responses = data.batch.get("responses", None)
+    response_mask = data.batch.get("response_mask", None)
+    if not isinstance(responses, torch.Tensor) or not isinstance(response_mask, torch.Tensor):
+        raise ValueError("DRA sentence encoder requires tensor responses and response_mask")
+    texts: list[str] = []
+    for response_ids, mask in zip(responses, response_mask, strict=True):
+        length = int(mask.sum().item())
+        valid_ids = response_ids[:length].detach().cpu().tolist()
+        texts.append(tokenizer.decode(valid_ids, skip_special_tokens=True))
+    return texts
+
+
+def _resolve_encoder_device(config: Any) -> str:
+    requested = str(_cfg_get(config, "diversity_embedding_device", "auto")).strip().lower()
+    if requested != "auto":
+        return requested
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _load_sentence_encoder(config: Any, device: str) -> Any:
+    model_name = str(_cfg_get(config, "diversity_embedding_model", "jinaai/jina-embeddings-v2-small-en"))
+    backend = str(_cfg_get(config, "diversity_embedding_backend", "auto")).strip().lower()
+    trust_remote_code = bool(_cfg_get(config, "diversity_trust_remote_code", True))
+    cache_key = (model_name, backend, device, trust_remote_code)
+    if cache_key in _SENTENCE_ENCODER_CACHE:
+        return _SENTENCE_ENCODER_CACHE[cache_key]
+
+    errors: list[str] = []
+    if backend in {"auto", "jina_auto", "transformers"}:
+        try:
+            from transformers import AutoModel
+
+            model = AutoModel.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+            to_fn = getattr(model, "to", None)
+            if callable(to_fn):
+                model = to_fn(device)
+            eval_fn = getattr(model, "eval", None)
+            if callable(eval_fn):
+                eval_fn()
+            if not hasattr(model, "encode"):
+                raise AttributeError(f"{model_name} does not expose an encode(...) method")
+            _SENTENCE_ENCODER_CACHE[cache_key] = model
+            return model
+        except Exception as exc:  # pragma: no cover - depends on optional model packages
+            errors.append(f"transformers AutoModel path failed: {exc!r}")
+
+    if backend in {"auto", "sentence_transformers", "sentence-transformers"}:
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            model = SentenceTransformer(model_name, trust_remote_code=trust_remote_code, device=device)
+            _SENTENCE_ENCODER_CACHE[cache_key] = model
+            return model
+        except Exception as exc:  # pragma: no cover - optional dependency
+            errors.append(f"sentence-transformers path failed: {exc!r}")
+
+    raise RuntimeError(
+        "Could not load DRA sentence encoder. Install optional dependencies or use "
+        "composer.diversity_embedding_source='actor_hidden'. Attempts: " + "; ".join(errors)
+    )
+
+
+def _encode_completion_texts(texts: list[str], config: Any) -> torch.Tensor:
+    device = _resolve_encoder_device(config)
+    model = _load_sentence_encoder(config, device)
+    max_length = int(_cfg_get(config, "diversity_embedding_max_length", _cfg_get(config, "cosine_max_len", 3584)))
+    batch_size = int(_cfg_get(config, "diversity_embedding_batch_size", 32))
+
+    encode = getattr(model, "encode")
+    attempts = [
+        {"max_length": max_length, "device": device},
+        {"max_length": max_length},
+        {"max_tokens_per_text": max_length, "device": device},
+        {"batch_size": batch_size, "convert_to_tensor": True, "show_progress_bar": False},
+        {},
+    ]
+    last_error: Exception | None = None
+    for kwargs in attempts:
+        try:
+            with torch.no_grad():
+                embeddings = encode(texts, **kwargs)
+            if isinstance(embeddings, np.ndarray):
+                embeddings = torch.from_numpy(embeddings)
+            if not isinstance(embeddings, torch.Tensor):
+                embeddings = torch.as_tensor(embeddings)
+            return embeddings.to(device=device, dtype=torch.float32)
+        except TypeError as exc:
+            last_error = exc
+            continue
+    raise RuntimeError(f"Sentence encoder encode(...) failed for supported signatures: {last_error!r}")
+
+
+def _resolve_dra_embeddings(data: Any, config: Any, tokenizer: Any | None) -> torch.Tensor:
+    source = str(_cfg_get(config, "diversity_embedding_source", "actor_hidden")).strip().lower()
+    response_mask = data.batch["response_mask"]
+    if source in {"sentence_encoder", "sentence-transformer", "sentence_transformer"}:
+        texts = _decode_response_texts(data, tokenizer)
+        return _encode_completion_texts(texts, config).to(device=response_mask.device)
+
+    if source not in {"actor_hidden", "hidden_states"}:
+        raise ValueError("diversity_embedding_source must be one of: sentence_encoder, actor_hidden")
+
+    embeddings = _maybe_get(data, "response_hidden_states")
+    if embeddings is None:
+        embeddings = _maybe_get(data, "hidden_states")
+    if embeddings is None:
+        raise ValueError(
+            "No hidden states found in the data. DRA-GRPO requires hidden states for actor_hidden similarity."
+        )
+    if embeddings.ndim == 3:
+        mask = response_mask.unsqueeze(-1)
+        return (embeddings * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+    if embeddings.ndim == 2:
+        return embeddings
+    raise ValueError(
+        f"Unexpected embedding rank for DRA-GRPO: {tuple(embeddings.shape)}. Expected (B,T,D) or (B,D)."
+    )
 
 
 def _resolve_sequence_correctness(data: Any, sequence_rewards: torch.Tensor) -> torch.Tensor:
@@ -330,46 +502,30 @@ def _apply_length_dependent_reward_transform(data: Any, config: Any) -> None:
     _write_sequence_rewards_as_token_rewards(data, adjusted)
 
 
-def _apply_diversity_adjusted_reward_transform(data: Any, config: Any) -> None:
+def _apply_diversity_adjusted_reward_transform(data: Any, config: Any, *, tokenizer: Any | None = None) -> None:
     from grpo_composer.core.rewards.diversity_adjusted import DiversityAdjustedRewardCalculator
 
     token_level_rewards = data.batch["token_level_rewards"]
     response_mask = data.batch["response_mask"]
 
     sequence_rewards = _sequence_rewards_from_token(token_level_rewards, response_mask)
-    sequence_correctness = _resolve_sequence_correctness(data, sequence_rewards)
-
-    # DRA-GRPO uses pairwise similarity of output embeddings.
-    # If the generator doesn't emit true hidden state embeddings, we approximate 
-    # similarity using a Bag-of-Words feature hash on the generated tokens.
-    embeddings = _maybe_get(data, "response_hidden_states")
-    if embeddings is None:
-        # Backward-compatible alias used by earlier trainer/worker patches.
-        embeddings = _maybe_get(data, "hidden_states")
-    if embeddings is None:
-        raise ValueError(
-            "No hidden states found in the data. DRA-GRPO requires hidden states to compute pairwise similarity."
-        )
-    elif embeddings.ndim == 3:
-        mask = response_mask.unsqueeze(-1)  # (B, T, 1)
-        pooled_embeddings = (embeddings * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
-    elif embeddings.ndim == 2:
-        pooled_embeddings = embeddings
-    else:
-        raise ValueError(
-            f"Unexpected embedding rank for DRA-GRPO: {tuple(embeddings.shape)}. Expected (B,T,D) or (B,D)."
-        )
+    raw_sequence_rewards = _resolve_dra_reward_source(data, sequence_rewards, config)
+    pooled_embeddings = _resolve_dra_embeddings(data, config, tokenizer).to(
+        device=sequence_rewards.device, dtype=torch.float32
+    )
 
     if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
         print(pooled_embeddings.shape)
 
     epsilon = float(_cfg_get(config, "diversity_epsilon", 1e-6))
     adjusted = torch.zeros_like(sequence_rewards)
+    weights = torch.zeros_like(sequence_rewards)
+    smi = torch.zeros_like(sequence_rewards)
     groups = _get_uid_groups(data, sequence_rewards.shape[0])
 
     for indices in groups.values():
         idx = torch.tensor(indices, device=sequence_rewards.device, dtype=torch.long)
-        grp_rewards = sequence_correctness[idx].unsqueeze(0)
+        grp_rewards = raw_sequence_rewards[idx].unsqueeze(0)
         grp_embeddings = pooled_embeddings[idx].unsqueeze(0).float()
         
         calculator = DiversityAdjustedRewardCalculator(
@@ -377,13 +533,25 @@ def _apply_diversity_adjusted_reward_transform(data: Any, config: Any) -> None:
             embedding=grp_embeddings, 
             epsilon=epsilon
         )
-        grp_adjusted = calculator.compute_rewards().squeeze(0)
+        grp_adjusted, grp_weights, grp_smi = calculator.compute_adjustment()
+        grp_adjusted = grp_adjusted.squeeze(0)
+        weights[idx] = grp_weights.squeeze(0).to(device=weights.device, dtype=weights.dtype)
+        smi[idx] = grp_smi.squeeze(0).to(device=smi.device, dtype=smi.dtype)
         adjusted[idx] = grp_adjusted
+
+    _set_batch_tensor(data, "composer_dra_raw_rewards", raw_sequence_rewards)
+    _set_batch_tensor(data, "composer_dra_adjusted_rewards", adjusted)
+    _set_batch_tensor(data, "composer_dra_weights", weights)
+    _set_batch_tensor(data, "composer_dra_smi", smi)
 
     if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
         print("🧮 [DEBUG] DRA-GRPO Diversity Penalty Applied:")
-        print(f"          Original Sequence Rewards (Mean): {sequence_correctness.mean().item():.4f}")
+        print(f"          Raw Sequence Rewards (Mean): {raw_sequence_rewards.mean().item():.4f}")
         print(f"          Adjusted Sequence Rewards (Mean): {adjusted.mean().item():.4f}")
+        print(
+            "          Diversity Weights (Mean/Min/Max): "
+            f"{weights.mean().item():.4f}/{weights.min().item():.4f}/{weights.max().item():.4f}"
+        )
 
     _write_sequence_rewards_as_token_rewards(data, adjusted)
 
