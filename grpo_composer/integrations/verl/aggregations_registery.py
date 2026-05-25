@@ -99,7 +99,7 @@ def agg_group_learnable(loss_mat, mask, config, **kwargs):
             learnable=False,
         )
 
-    return module.aggregate(loss_mat, mask)
+    return module.aggregate(loss_mat, mask, **kwargs)
 
 
 def agg_difficulty_weighted(loss_mat, mask, config, **kwargs):

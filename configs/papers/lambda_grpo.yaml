@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # λ-GRPO — Learnable Token Preferences
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://arxiv.org/abs/2510.06870
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. Replaces uniform 1/G weighting with learnable f_λ(o_i)
@@ -12,7 +12,7 @@
 #   Advantage:     Standard GRPO (base)
 #   Clipping:      Symmetric (base GRPO)
 #   Aggregation:   GroupLearnableAggregation (λ-GRPO specific!)
-#   KL:            Optional (paper doesn't specify)
+#   KL:            None here; λ-GRPO isolates token aggregation.
 #
 # Note: λ is a nn.Parameter in GroupLearnableAggregation.
 #   The worker update path must register it into optimizer param groups
@@ -22,6 +22,9 @@ algorithm:
   adv_estimator: grpo
 actor_rollout_ref:
   actor:
+    use_dynamic_bsz: false
+    shuffle: false
+    ppo_micro_batch_size_per_gpu: 4
     policy_loss:
       loss_mode: composer
   rollout:
@@ -30,8 +33,8 @@ composer:
   clip_ratio: 0.2
   clip_mode: symmetric
   agg_mode: group_learnable
-  regularizer: kl
-  reg_coef: 0.01
+  regularizer: none
+  reg_coef: 0.0
   lambda_learnable: true
   lambda_init: 0.0
   lambda_r: 0.1111

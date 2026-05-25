@@ -49,6 +49,6 @@ If either fails, training exits immediately with actionable errors.
 ## 5. Common Misconfigurations Caught Early
 
 - missing `actor_rollout_ref.actor.policy_loss.loss_mode=composer`
-- unsupported `group_learnable + lambda_learnable=true`
+- grouped rollout configs with actor shuffle/dynamic batching enabled
 - missing required parquet columns for special estimators/reward pipelines
 - unsupported Info-GRPO path without augmented rollout tensors

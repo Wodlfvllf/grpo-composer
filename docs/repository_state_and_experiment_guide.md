@@ -173,7 +173,7 @@ Implemented flow plugins:
 ### 5.5 Key runtime guardrails in trainer
 
 The trainer enforces constraints that directly affect config readiness:
-- `group_learnable + lambda_learnable=true` is explicitly blocked in `_validate_supported_modes`
+- grouped actor-time methods (`preference`, `mutual_info`, `difficulty_weighted`, `group_learnable`) require intact rollout groups
 - multiple estimators and reward transforms raise clear errors when required batch fields are missing
 
 ## 6. Training and Runtime Infrastructure
@@ -269,12 +269,12 @@ Legend:
   - mutual info regularizer requires augmented rollout tensors (`log_probs_aug`, `mask_aug`)
   - this typically needs dual rollout logic or equivalent augmentation flow not currently wired end-to-end
 
-### 8.4 Currently blocked by explicit trainer constraint
+### 8.4 Currently wired with grouped actor constraints
 
 - `configs/papers/lambda_grpo.yaml`
   - sets `lambda_learnable: true`
-  - current trainer explicitly rejects `group_learnable + lambda_learnable=true`
-  - needs optimizer/plumbing work before faithful training
+  - actor optimizer registers the scalar λ parameter with `lambda_lr`
+  - `group_learnable` requires intact per-prompt rollout groups so `f_λ` is normalized within each prompt group
 
 ### 8.5 Paper-fidelity mismatches in config semantics
 
@@ -420,7 +420,7 @@ Based on your run history, the following issues are known and relevant:
    - RTS scores
    - posterior reward channels
 2. Implement or integrate dual-rollout path for Info-GRPO.
-3. Add lambda optimizer/plumbing to enable `lambda_learnable=true` variants.
+3. Add runtime smoke tests for `lambda_learnable=true` variants.
 4. Add tests for each component family plus config-level readiness tests.
 
 ### P2 (developer experience)

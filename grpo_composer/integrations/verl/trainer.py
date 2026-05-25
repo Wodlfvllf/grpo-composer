@@ -799,7 +799,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
         regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
         agg_mode = str(_cfg_get(composer_cfg, "agg_mode", "token_mean")).lower()
         flow = str(_cfg_get(composer_cfg, "composer_flow", _cfg_get(composer_cfg, "flow", "default"))).lower()
-        return regularizer in {"preference", "mutual_info"} or agg_mode == "difficulty_weighted" or flow == "info_grpo"
+        return regularizer in {"preference", "mutual_info"} or agg_mode in {"difficulty_weighted", "group_learnable"} or flow == "info_grpo"
 
     def _rollout_n(self) -> int:
         rollout_n = _cfg_get_nested(self.config, ("actor_rollout_ref", "rollout", "n"), 1)
@@ -820,8 +820,14 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
         errors: list[str] = []
         composer_cfg = getattr(self, "composer_config_dict", {})
         regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).lower()
+        agg_mode = str(_cfg_get(composer_cfg, "agg_mode", "token_mean")).lower()
         flow = str(_cfg_get(composer_cfg, "composer_flow", _cfg_get(composer_cfg, "flow", "default"))).lower()
-        grouped_label = "Info-GRPO" if regularizer == "mutual_info" or flow == "info_grpo" else "grouped rollout"
+        if regularizer == "mutual_info" or flow == "info_grpo":
+            grouped_label = "Info-GRPO"
+        elif agg_mode == "group_learnable":
+            grouped_label = "λ-GRPO"
+        else:
+            grouped_label = "grouped rollout"
 
         if (regularizer == "mutual_info" or flow == "info_grpo") and rollout_n % 2 != 0:
             errors.append("Info-GRPO requires actor_rollout_ref.rollout.n to be even: total original + augmented trajectories")
