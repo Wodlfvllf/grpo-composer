@@ -391,6 +391,21 @@ def _apply_posterior_reward_transform(data: Any, config: Any) -> None:
     outcome_rewards = _maybe_get(data, "composer_outcome_rewards")
     thinking_rewards = _maybe_get(data, "composer_thinking_rewards")
     if format_rewards is None or outcome_rewards is None or thinking_rewards is None:
+        if bool(_cfg_get(config, "posterior_strict", True)):
+            missing = [
+                name
+                for name, value in [
+                    ("composer_format_rewards", format_rewards),
+                    ("composer_outcome_rewards", outcome_rewards),
+                    ("composer_thinking_rewards", thinking_rewards),
+                ]
+                if value is None
+            ]
+            raise ValueError(
+                "composer.reward_pipeline includes 'posterior', but required posterior reward channels are missing: "
+                + ", ".join(missing)
+                + ". Use grpo_composer/rewards/posterior.py or provide these fields in reward_extra_info."
+            )
         return
 
     tensors = []

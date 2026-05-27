@@ -223,6 +223,71 @@ def _prepare_dapo_math_17k_dataset(output_dir: Path) -> tuple[str, str]:
     return str(train_path), str(val_path)
 
 
+_POSTERIOR_SYSTEM_PROMPT = """A conversation between User and Assistant. The user asks a question, and the Assistant solves it.
+The Assistant must first write its reasoning process inside <think> </think> tags, then write the final answer inside <answer> </answer> tags.
+For math problems, put the final answer inside \\boxed{} within the <answer> block.
+The final format that must be followed is:
+<think> reasoning process here </think>
+<answer> \\boxed{final answer here} </answer>
+"""
+
+
+def _posterior_system_prompt() -> str:
+    return _POSTERIOR_SYSTEM_PROMPT
+
+
+def _prepare_posterior_math_dataset(output_dir: Path) -> tuple[str, str]:
+    """DAPO-Math-17k with Posterior-GRPO think/answer prompting.
+
+    This preset supports Posterior-GRPO smoke/math runs where outcome reward is
+    exact-answer correctness and thinking reward is zero/heuristic/precomputed.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    train_path = output_dir / "train_posterior_math.parquet"
+    val_path = output_dir / "test_posterior_math.parquet"
+    if train_path.exists() and val_path.exists():
+        return str(train_path), str(val_path)
+
+    ds = load_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train")
+    system_prompt = _posterior_system_prompt()
+
+    def make_map_fn(split: str):
+        def process_fn(example, idx):
+            prompt_text = example.get("prompt") or example.get("problem") or example.get("question")
+            answer = (
+                example.get("answer")
+                or example.get("ground_truth")
+                or example.get("solution")
+                or ""
+            )
+            if isinstance(answer, str) and "\\boxed{" in answer:
+                try:
+                    answer = _extract_boxed_answer(answer)
+                except ValueError:
+                    pass
+            return {
+                "data_source": "posterior_math",
+                "prompt": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": str(prompt_text)},
+                ],
+                "ability": "math",
+                "reward_model": {"style": "rule", "ground_truth": str(answer)},
+                "extra_info": {
+                    "split": split,
+                    "index": idx,
+                    "reward_schema": "posterior_think_answer_math",
+                    "question": str(prompt_text),
+                },
+            }
+        return process_fn
+
+    split = ds.train_test_split(test_size=0.05, seed=42)
+    split["train"].map(make_map_fn("train"), with_indices=True).to_parquet(str(train_path))
+    split["test"].map(make_map_fn("test"), with_indices=True).to_parquet(str(val_path))
+    return str(train_path), str(val_path)
+
+
 def _prepare_aime_dataset(output_dir: Path) -> tuple[str, str]:
     """AIME 2024 — 30 problems, eval-only really; we use it as both."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -472,6 +537,8 @@ _PRESET_REGISTRY = {
     "lighteval":       ("lighteval_math", _prepare_light_eval_maths_dataset),
     "dapo_math_17k":   ("dapo_math_17k",  _prepare_dapo_math_17k_dataset),
     "dapo":            ("dapo_math_17k",  _prepare_dapo_math_17k_dataset),
+    "posterior_math":  ("posterior_math", _prepare_posterior_math_dataset),
+    "posterior_dapo_math": ("posterior_math", _prepare_posterior_math_dataset),
     "aime":            ("aime",           _prepare_aime_dataset),
     "amc":             ("amc",            _prepare_amc_dataset),
     "gpqa":            ("gpqa",           _prepare_gpqa_dataset),

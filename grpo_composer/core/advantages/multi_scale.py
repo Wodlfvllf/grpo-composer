@@ -1,3 +1,6 @@
+from itertools import combinations
+from math import comb
+
 import torch
 from typing import Union, List
 
@@ -6,10 +9,10 @@ from .base import AdvantageFunction
 
 class MultiScaleAdvantageFunction(AdvantageFunction):
     """
-    MS-GRPO: Multi-Scale Advantage via Dilated Scale Sampling
+    MS-GRPO: Multi-Scale Advantage via sampled subgroup comparisons
 
-    Calculates advantages over randomly sampled subgroups of various scales (sizes)
-    to reduce variance and prevent combinatorial explosion.
+    Calculates advantages over exact small subgroup sets or randomly sampled
+    subgroups of various scales to avoid combinatorial explosion.
     
     Paper: Multi-Scale Group Relative Policy Optimization (MS-GRPO)
     """
@@ -25,22 +28,23 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
         """
         Args:
             tau_min: Minimum scale size (must be >= 2 for std).
-            num_scales (M): Number of different subgroup sizes (τ) to sample. 
-                            Scales are uniformly distributed between tau_min and G.
-            samples_per_scale (K): Number of random subgroups to sample per scale.
+            num_scales (M): Number of different subgroup sizes (τ) to use.
+                            Scales are evenly spaced between tau_min and G.
+            samples_per_scale (K): Number of anchored subgroups to sample per scale
+                                   when exact enumeration is too expensive.
             weights: List of weights for each scale. Defaults to uniform.
             epsilon: Small constant to avoid division by zero in variance computation.
         """
         super().__init__()
         self.tau_min = max(tau_min, 2)
-        self.num_scales = num_scales
-        self.samples_per_scale = samples_per_scale
+        self.num_scales = max(int(num_scales), 1)
+        self.samples_per_scale = max(int(samples_per_scale), 1)
         self.weights = weights
         self.epsilon = epsilon
 
     def compute_advantages(self, rewards: torch.Tensor) -> torch.Tensor:
         """
-        Compute MS-GRPO advantages using Dilated Scale Sampling.
+        Compute MS-GRPO advantages using evenly spaced scales and sampled subgroups.
         
         Args:
             rewards: Tensor of shape (1, G) containing sequence scores for a single prompt group.
@@ -53,6 +57,8 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
             rewards = rewards.unsqueeze(0)
             
         B, G = rewards.shape
+        if G < 2:
+            return torch.zeros_like(rewards)
         rewards = rewards.unsqueeze(-1)  # (1, G, 1) to match vectorized math
 
         num_scales = min(self.num_scales, max(1, G - self.tau_min + 1))
@@ -68,8 +74,19 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
             weights = torch.ones(actual_num_scales, device=rewards.device) / actual_num_scales
         else:
             weights = torch.tensor(self.weights, device=rewards.device, dtype=rewards.dtype)
+            if weights.ndim != 1:
+                raise ValueError(f"ms_weights must be 1D, got shape {tuple(weights.shape)}")
             if len(weights) > actual_num_scales:
                 weights = weights[:actual_num_scales]
+            if len(weights) != actual_num_scales:
+                raise ValueError(
+                    f"ms_weights must provide one weight per selected scale, got {len(weights)} weights "
+                    f"for {actual_num_scales} scales"
+                )
+            if torch.any(weights < 0):
+                raise ValueError("ms_weights must be non-negative")
+            if torch.sum(weights) <= 0:
+                raise ValueError("ms_weights must sum to a positive value")
             weights = weights / weights.sum()
 
         device = rewards.device
@@ -77,7 +94,7 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
         
         all_scale_advantages = []
 
-        # 3. Vectorized Subgroup Sampling (Dilated Scale Sampling)
+        # 3. Exact-or-random response-anchored subgroup sampling
         for scale_idx, tau in enumerate(scales):
             tau = tau.item()
             K = self.samples_per_scale
@@ -87,6 +104,13 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
                 K_actual = 1
                 # Shape: (1, G) containing indices 0.
                 subgroup_indices = torch.zeros(1, G, dtype=torch.long, device=device)
+            elif comb(G - 1, tau - 1) <= K:
+                groups = []
+                for g in range(G):
+                    others = [idx for idx in range(G) if idx != g]
+                    groups.append([[g, *combo] for combo in combinations(others, tau - 1)])
+                subgroup_indices = torch.tensor(groups, dtype=torch.long, device=device).unsqueeze(0).expand(B, -1, -1, -1)
+                K_actual = subgroup_indices.shape[2]
             else:
                 K_actual = K
                 # Create mask of shape (B, G, K_actual, G)
@@ -106,6 +130,7 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
             if tau == G:
                 # Full scale shortcut: (B, G, 1) -> (B, 1, 1, G, 1) -> (B, G, K=1, tau=G, T=1)
                 sub_rewards = rewards.unsqueeze(1).unsqueeze(2).expand(B, G, 1, G, 1)
+                r_i = rewards.unsqueeze(2)  # (B, G, K=1, 1)
             else:
                 # Expand rewards: (B, 1, 1, G, 1)
                 rewards_expanded = rewards.view(B, 1, 1, G, -1).expand(B, G, K_actual, G, -1)
@@ -113,9 +138,9 @@ class MultiScaleAdvantageFunction(AdvantageFunction):
                 indices_expanded = subgroup_indices.unsqueeze(-1).expand(-1, -1, -1, -1, 1)
                 
                 sub_rewards = torch.gather(rewards_expanded, 3, indices_expanded)
+                r_i = sub_rewards[..., 0, :] # (B, G, K, 1)
 
             # 5. Compute Advantage within the Subgroup
-            r_i = sub_rewards[..., 0, :] # (B, G, K, 1)
             mu_S = sub_rewards.mean(dim=3) # (B, G, K, 1)
             
             # Use unbiased=False to prevent std blowup on tiny τ subsets

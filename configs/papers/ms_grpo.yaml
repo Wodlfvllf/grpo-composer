@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # MS-GRPO — Multi-Scale Group Relative Policy Optimization
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://openreview.net/forum?id=ktHj6YazEE
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. Multi-scale advantage: computes advantages at multiple subgroup sizes
@@ -14,15 +14,17 @@
 #   Aggregation:   Token mean (base GRPO)
 #   KL:            Standard KL (base GRPO)
 #
-# Note: Current implementation uses dilated/random subgroup sampling via
-#   ms_num_scales and ms_samples_per_scale. It is therefore a sampled
-#   approximation to the all-subgroup objective, not exhaustive enumeration.
+# Note: Current implementation uses evenly spaced scale selection. For each
+#   selected scale it enumerates all response-anchored subgroups when feasible
+#   (C(G-1, τ-1) <= K), otherwise random-samples response-anchored subgroups.
+#   It does not yet implement Jaccard-diverse subgroup selection for large
+#   subgroup spaces.
 
 algorithm:
   adv_estimator: multi_scale_grpo
   ms_tau_min: 2
   ms_num_scales: 4
-  ms_samples_per_scale: 4
+  ms_samples_per_scale: 8
   ms_weights: null
 actor_rollout_ref:
   actor:

@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # P-GRPO — Posterior-GRPO: Rewarding Reasoning Processes
-# Paper: "Posterior-GRPO: Rewarding Reasoning Processes in Code Generation"
+# Paper: https://arxiv.org/abs/2508.05170
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. REWARD: Composite reward with posterior gating
@@ -17,9 +17,40 @@
 #   Aggregation:   Global token (like DAPO) — sum / total_tokens
 #   Regularizer:   None (no KL)
 #   Reward:        PosteriorCompositeRewardCalculator (P-GRPO specific!)
+#
+# This single config is adaptable:
+#   - default thinking_mode=zero keeps the gated process term disabled
+#     (R = R_f + R_o) while exercising posterior reward plumbing.
+#   - set thinking_mode=heuristic for a lightweight reasoning proxy.
+#   - set thinking_mode=precomputed to read thinking_reward/process_reward from extra_info.
+#   - set thinking_mode=model to use the built-in Hugging Face loader below, or
+#     point thinking_model_path at any '<module-or-file>:<callable>'.
+# Paper-faithful code runs additionally require outcome_mode=code plus a safe
+# verifier/test runner, or precomputed code_passed/test_passed in extra_info.
+
+data:
+  preset: posterior_math
 
 algorithm:
   adv_estimator: grpo
+
+custom_reward_function:
+  path: grpo_composer/rewards/posterior.py
+  name: compute_score
+  reward_kwargs:
+    format_mode: think_answer_tags
+    # For paper-faithful code runs, override to outcome_mode=code and provide
+    # a safe verifier/precomputed code_passed in extra_info.
+    outcome_mode: math
+    # thinking_mode options: zero | heuristic | precomputed | model
+    thinking_mode: zero
+    # Default model loader. Place model files under thinking_model_dir or override
+    # this path with your own '<module-or-file>:<callable>'.
+    thinking_model_path: grpo_composer.rewards.posterior_thinking_model:score_reasoning
+    thinking_model_dir: models/posterior_thinking_reward
+    thinking_model_device: auto
+    thinking_model_max_length: 2048
+
 actor_rollout_ref:
   actor:
     policy_loss:
@@ -31,5 +62,6 @@ composer:
   agg_mode: global_token
   regularizer: none
   reg_coef: 0.0
+  posterior_strict: true
   composer_reward_pipeline:
   - posterior

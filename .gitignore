@@ -63,6 +63,9 @@ ENV/
 # Jupyter
 .ipynb_checkpoints/
 
+# Local reward model checkpoints
+models/posterior_thinking_reward/
+
 # mypy
 .mypy_cache/
 
