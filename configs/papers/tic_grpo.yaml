@@ -6,18 +6,28 @@
 #   1. Length-corrected advantage: removes length bias from rewards
 #   2. Trajectory-level clipping: clips at sequence level, not token level
 #   3. Upper-only clip: only caps ratio growth (no lower bound penalty)
-#   4. Standard KL regularizer
+#   4. Standard KL regularizer via true reference-policy log-probs
+#
+# Implementation note:
+#   composer.clip_mode=trajectory now uses the TIC sequence-level loss branch
+#   in integrations/verl/losses.py. That branch computes its own mean over
+#   trajectories, so agg_mode is ignored for the policy-gradient term here.
 
 algorithm:
   adv_estimator: length_corrected_grpo
 actor_rollout_ref:
   actor:
+    # Instantiate veRL's reference policy and carry ref_log_prob into composer
+    # KL. Set upstream KL coefficient to 0.0 so composer.reg_coef owns KL.
+    use_kl_loss: true
+    kl_loss_coef: 0.0
+    kl_loss_type: kl
     policy_loss:
       loss_mode: composer
 composer:
   clip_ratio: 0.2
   clip_mode: trajectory
   clip_ratio_high: 1.28
-  agg_mode: token_mean
+  agg_mode: trajectory_level
   regularizer: kl
   reg_coef: 0.01

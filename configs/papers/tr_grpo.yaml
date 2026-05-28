@@ -3,15 +3,28 @@
 # Paper: https://arxiv.org/abs/2503.12345
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
-#   1. Weighted trust region clipping: per-token dynamic bounds
-#   2. Weighted token aggregation: down-weights confident tokens
-#   3. Weighted KL divergence regularizer
-#   4. All weights derived from token probability confidence
+#   1. Token-regulated trust region objective:
+#        min(w_{i,t} r_{i,t} A_{i,t}, clip(w_{i,t} r_{i,t}) A_{i,t})
+#   2. Weighted KL divergence regularizer:
+#        D_KL[w; π_θ || π_ref]
+#   3. Global-token aggregation over the weighted objective
+#   4. All weights derived from stop-gradient token probability confidence
+#
+# Implementation note:
+#   The TR weight is already applied inside composer.clip_mode=weighted_trust.
+#   Do not also use agg_mode=weighted_token in this paper config, or the policy
+#   loss will be weighted twice. weighted_token remains available as a separate
+#   mix-and-match component for non-paper hybrids.
 
 algorithm:
   adv_estimator: grpo
 actor_rollout_ref:
   actor:
+    # Instantiate veRL's reference policy and carry ref_log_prob into composer
+    # weighted KL. Set upstream KL coefficient to 0.0 so composer.reg_coef owns KL.
+    use_kl_loss: true
+    kl_loss_coef: 0.0
+    kl_loss_type: kl
     policy_loss:
       loss_mode: composer
   rollout:
@@ -22,7 +35,7 @@ composer:
   clip_ratio_low: 0.2
   clip_ratio_high: 0.2
   clip_mode: weighted_trust
-  agg_mode: weighted_token
+  agg_mode: global_token
   regularizer: weighted_kl
   reg_coef: 0.01
   tr_alpha: 2.0

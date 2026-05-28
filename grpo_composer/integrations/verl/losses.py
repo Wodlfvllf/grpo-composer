@@ -132,28 +132,86 @@ def compute_composer_loss(
     else:
         ratio_for_objective = ratio
 
-    # (B, T) — PPO surrogate losses (negative because we maximize objective)
-    pg_losses1 = -advantages * ratio_for_objective  # unclipped: -A_i · ρ_{i,t} (weighted for TR-GRPO)
-    pg_losses2 = -advantages * clipped_ratio      # clipped:   -A_i · clip(ρ_{i,t})
-    pg_losses = torch.maximum(pg_losses1, pg_losses2)  # pessimistic bound
+    trajectory_metrics: dict[str, Any] = {}
+    if clip_mode == "trajectory":
+        response_mask_f = response_mask.to(dtype=log_prob.dtype)
+        token_count = response_mask_f.sum(dim=-1).clamp(min=1.0)
 
-    if use_dual_clip:
-        pg_losses3 = -advantages * clip_ratio_c
-        pg_losses = torch.where(advantages < 0, torch.min(pg_losses3, pg_losses), pg_losses)
+        # TIC-GRPO uses one importance ratio for the whole response:
+        # ρ_i = exp(Σ_t log π_θ(y_{i,t}|...) - log π_old(y_{i,t}|...)).
+        trajectory_log_ratio = (negative_approx_kl * response_mask_f).sum(dim=-1)
+        trajectory_ratio = torch.exp(torch.clamp(trajectory_log_ratio, min=-20.0, max=20.0))
 
-    if rollout_is_weights is not None:
-        rollout_is_weights = _as_tensor(
-            rollout_is_weights, name="rollout_is_weights", device=pg_losses.device
-        )
-        _validate_tensor_shape(
-            rollout_is_weights,
-            ndim=(1, 2),
-            first_dim=pg_losses.shape[0],
-            name="rollout_is_weights",
-        )
-        if rollout_is_weights.ndim == 1:
-            rollout_is_weights = rollout_is_weights.unsqueeze(-1)
-        pg_losses = pg_losses * rollout_is_weights
+        if clipped_ratio.ndim == 2 and clipped_ratio.shape[-1] == 1:
+            clipped_trajectory_ratio = clipped_ratio.squeeze(-1)
+        elif clipped_ratio.ndim == 1:
+            clipped_trajectory_ratio = clipped_ratio
+        else:
+            raise ValueError(
+                "clip_mode='trajectory' must return a sequence-level clipped ratio "
+                f"with shape (B,) or (B, 1), got {tuple(clipped_ratio.shape)}"
+            )
+
+        # Advantages are broadcast token-wise upstream; collapse back to one
+        # response-level advantage for TIC's trajectory-level objective.
+        sequence_advantages = (advantages * response_mask_f).sum(dim=-1) / token_count
+
+        pg_losses1 = -sequence_advantages * trajectory_ratio
+        pg_losses2 = -sequence_advantages * clipped_trajectory_ratio
+        pg_losses = torch.maximum(pg_losses1, pg_losses2)
+
+        if use_dual_clip:
+            pg_losses3 = -sequence_advantages * clip_ratio_c
+            pg_losses = torch.where(sequence_advantages < 0, torch.min(pg_losses3, pg_losses), pg_losses)
+
+        if rollout_is_weights is not None:
+            rollout_is_weights = _as_tensor(
+                rollout_is_weights, name="rollout_is_weights", device=pg_losses.device
+            )
+            _validate_tensor_shape(
+                rollout_is_weights,
+                ndim=(1, 2),
+                first_dim=pg_losses.shape[0],
+                name="rollout_is_weights",
+            )
+            if rollout_is_weights.ndim == 2:
+                if rollout_is_weights.shape == response_mask.shape:
+                    rollout_is_weights = (rollout_is_weights * response_mask_f).sum(dim=-1) / token_count
+                elif rollout_is_weights.shape[-1] == 1:
+                    rollout_is_weights = rollout_is_weights.squeeze(-1)
+                else:
+                    rollout_is_weights = rollout_is_weights.mean(dim=-1)
+            pg_losses = pg_losses * rollout_is_weights
+
+        pg_loss = pg_losses.mean()
+        pg_clipfrac = torch.gt(pg_losses2, pg_losses1).float().mean()
+        trajectory_metrics = {
+            "actor/trajectory_ratio_mean": trajectory_ratio.detach().mean().item(),
+            "actor/trajectory_ratio_max": trajectory_ratio.detach().max().item(),
+        }
+    else:
+        # (B, T) — PPO surrogate losses (negative because we maximize objective)
+        pg_losses1 = -advantages * ratio_for_objective  # unclipped: -A_i · ρ_{i,t} (weighted for TR-GRPO)
+        pg_losses2 = -advantages * clipped_ratio      # clipped:   -A_i · clip(ρ_{i,t})
+        pg_losses = torch.maximum(pg_losses1, pg_losses2)  # pessimistic bound
+
+        if use_dual_clip:
+            pg_losses3 = -advantages * clip_ratio_c
+            pg_losses = torch.where(advantages < 0, torch.min(pg_losses3, pg_losses), pg_losses)
+
+        if rollout_is_weights is not None:
+            rollout_is_weights = _as_tensor(
+                rollout_is_weights, name="rollout_is_weights", device=pg_losses.device
+            )
+            _validate_tensor_shape(
+                rollout_is_weights,
+                ndim=(1, 2),
+                first_dim=pg_losses.shape[0],
+                name="rollout_is_weights",
+            )
+            if rollout_is_weights.ndim == 1:
+                rollout_is_weights = rollout_is_weights.unsqueeze(-1)
+            pg_losses = pg_losses * rollout_is_weights
 
     # (B,) or None — sequence-level reward for agg/reg that need it
     sequence_rewards = _infer_sequence_rewards(response_mask, kwargs, config)
@@ -167,21 +225,22 @@ def compute_composer_loss(
         runtime_context["sequence_rewards"] = sequence_rewards
     runtime_context["composer_config"] = composer_dict
 
-    # scalar — aggregated loss: (B, T) → scalar via token_mean, token_sum, etc.
-    if agg_mode in AGG_REGISTRY:
-        pg_loss = AGG_REGISTRY[agg_mode](pg_losses, response_mask, config, **runtime_context)
-    elif agg_mode in VERL_AGG_MODES:
-        pg_loss = agg_loss(
-            loss_mat=pg_losses,
-            loss_mask=response_mask,
-            loss_agg_mode=VERL_AGG_MODES[agg_mode],
-            **getattr(config, "global_batch_info", {}),
-        )
-    else:
-        raise ValueError(
-            f"Unknown agg_mode: {agg_mode}. "
-            f"Options: {list(AGG_REGISTRY.keys()) + list(VERL_AGG_MODES.keys())}"
-        )
+    if clip_mode != "trajectory":
+        # scalar — aggregated loss: (B, T) → scalar via token_mean, token_sum, etc.
+        if agg_mode in AGG_REGISTRY:
+            pg_loss = AGG_REGISTRY[agg_mode](pg_losses, response_mask, config, **runtime_context)
+        elif agg_mode in VERL_AGG_MODES:
+            pg_loss = agg_loss(
+                loss_mat=pg_losses,
+                loss_mask=response_mask,
+                loss_agg_mode=VERL_AGG_MODES[agg_mode],
+                **getattr(config, "global_batch_info", {}),
+            )
+        else:
+            raise ValueError(
+                f"Unknown agg_mode: {agg_mode}. "
+                f"Options: {list(AGG_REGISTRY.keys()) + list(VERL_AGG_MODES.keys())}"
+            )
 
     # scalar — regularization term (e.g. KL divergence)
     reg_term_value = torch.tensor(0.0, device=log_prob.device)
@@ -199,7 +258,8 @@ def compute_composer_loss(
         # scalar — final loss = pg_loss + β · reg_term
         pg_loss = pg_loss + reg_coef * reg_term_value
 
-    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
+    if clip_mode != "trajectory":
+        pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
 
     metrics: dict[str, Any] = {
         "actor/pg_clipfrac": pg_clipfrac.detach().item(),
@@ -209,6 +269,7 @@ def compute_composer_loss(
     }
     if sequence_rewards is not None:
         metrics["actor/sequence_reward_mean"] = sequence_rewards.mean().detach().item()
+    metrics.update(trajectory_metrics)
     metrics.update(reg_metrics)
 
     group_learnable_module = runtime_context.get("composer_group_learnable_module")

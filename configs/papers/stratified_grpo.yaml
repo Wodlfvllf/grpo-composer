@@ -3,6 +3,15 @@
 # Paper: "Stratified GRPO: Handling Structural Heterogeneity
 #         in Reinforcement Learning of LLM Search Agents"
 # ──────────────────────────────────────────────────────
+# STATUS: STALE / CURRENTLY UNSUPPORTED AS A PAPER CONFIG
+# The SAN advantage math is implemented, but this config is not runnable as a
+# faithful Stratified-GRPO setup yet. The paper assumes search-agent trajectories
+# partitioned into structural strata such as search-call count. The current
+# standard data/rollout path does not create `strata`, `stratum_ids`,
+# `trajectory_strata`, or `composer_strata`, and the advantage adapter raises if
+# they are missing. Retain this file as a paper-mapping sketch until a stratum
+# provider is wired and validated.
+# ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. ADVANTAGE: Stratified Advantage Normalization (SAN)
 #      Partitions trajectories into strata (e.g., by search count)
@@ -28,9 +37,9 @@
 
 algorithm:
   adv_estimator: stratified_grpo
+  stratified_alpha: 1.0
 actor_rollout_ref:
   actor:
-    stratified_alpha: 1.0
     policy_loss:
       loss_mode: composer
 composer:

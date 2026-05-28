@@ -2,6 +2,14 @@
 # Rank-GRPO — Intra-Group Preference Ranking
 # Paper: "RankGRPO: Ranking Reward Model"
 # ──────────────────────────────────────────────────────
+# STATUS: STALE / CURRENTLY UNSUPPORTED
+# This file is retained as a paper-mapping sketch only. It is not a faithful
+# supported RankGRPO reproduction yet: the current implementation lacks the
+# paper's trained RRM path, hierarchical correctness/length/RRM re-ranking,
+# paper-scale G=8/n=4 settings, and correctness-preserving advantage clipping.
+# Do not use this config for claimed RankGRPO reproduction results until those
+# gaps are implemented and validated.
+# ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. REWARD: Combines binary correctness with intra-group ranking
 #      Three modes (set via ranking_method):
@@ -39,7 +47,7 @@ composer:
   reg_coef: 0.01
   composer_reward_pipeline:
     - rank
-  ranking_type: heuristic      # or rrm (needs ranking_worker wired)
+  ranking_type: heuristic      # stale placeholder; paper requires RRM + hierarchical re-ranking
   ranking_method: weight       # weight|supplement|reward
   ranking_tau: 0.1
 

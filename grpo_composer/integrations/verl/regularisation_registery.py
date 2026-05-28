@@ -38,10 +38,24 @@ def reg_none(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 def reg_kl(log_prob, old_log_prob, response_mask, config, **kwargs):
     regularizer = KLDivergenceRegularizer()
+    ref_log_prob = kwargs.get("ref_log_probs")
+    if ref_log_prob is None:
+        ref_log_prob = kwargs.get("ref_log_prob")
+    if ref_log_prob is None:
+        ref_log_prob = kwargs.get("composer_ref_log_probs")
+    if ref_log_prob is None:
+        ref_log_prob = old_log_prob
+    else:
+        ref_log_prob = _as_tensor(ref_log_prob, name="ref_log_probs", device=log_prob.device)
+        _validate_tensor_shape(ref_log_prob, ndim=(2,), first_dim=log_prob.shape[0], name="ref_log_probs")
+        if ref_log_prob.shape != log_prob.shape:
+            raise ValueError(
+                f"ref_log_probs shape must match log_prob shape, got {ref_log_prob.shape} vs {log_prob.shape}"
+            )
     dummy_rewards = torch.zeros(log_prob.shape[0], device=log_prob.device)
     return regularizer.compute_regularization(
         log_probs=log_prob,
-        ref_log_probs=old_log_prob,
+        ref_log_probs=ref_log_prob,
         mask=response_mask,
         rewards=dummy_rewards,
     )

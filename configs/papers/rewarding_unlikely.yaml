@@ -1,6 +1,41 @@
 # ──────────────────────────────────────────────────────
 # Rewarding the Unlikely — Lifting GRPO Beyond Distribution Sharpening
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://arxiv.org/abs/2506.02355
+# ──────────────────────────────────────────────────────
+# ORIGINAL PAPER RECIPE (for reference; values below may intentionally differ)
+#   GRPO-Default:
+#     K = 1 PPO epoch
+#     KL = 0.02
+#     beta_rank = none
+#   GRPO-Unlikeliness-1:
+#     K = 1 PPO epoch
+#     KL = 0.10
+#     beta_rank = 0.25
+#   GRPO-Unlikeliness-2:
+#     K = 2 PPO epochs
+#     KL = 0.10
+#     beta_rank = 0.25
+#
+# COMPONENT-LIBRARY NOTE:
+#   The paper evaluates formal theorem proving with a Lean verifier, but the
+#   unlikeliness reward is a generic binary-reward transform. It is reasonable
+#   to use this component on GSM8K, AIME, MATH, etc. as long as the scorer gives
+#   a clean correctness signal.
+#
+# IMPLEMENTATION NOTES / TODOs:
+#   - Paper skips groups/samples with zero original advantage before applying
+#     the unlikeliness perturbation. Current pipeline applies the perturbation
+#     directly, so all-correct groups can become trainable unless filtering is
+#     added/enabled.
+#   - Current rank proxy uses average token log-probability. Paper ranks by
+#     policy probability of the whole completion; revisit whether to use summed
+#     sequence log-prob for paper-faithful mode vs length-normalized rank for
+#     math datasets.
+#   - For paper-style KL, prefer true reference-policy log-probs when available
+#     rather than old-policy log-probs, and raise reg_coef toward 0.10. In veRL
+#     0.6.1, set actor_rollout_ref.actor.use_kl_loss=true to instantiate the
+#     ref policy and produce ref_log_prob; set actor kl_loss_coef=0.0 if composer
+#     regularizer: kl should own the KL coefficient.
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. REWARD: Unlikeliness reward — rank-based penalty on correct solutions
@@ -22,8 +57,19 @@
 
 algorithm:
   adv_estimator: grpo
+  filter_groups:
+    enable: true
+    # Filter on original sequence reward before composer_reward_pipeline runs.
+    # For binary rewards this skips all-correct/all-wrong groups, matching the
+    # paper's zero-original-advantage skip in the repo's DAPO-style mechanism.
+    metric: seq_reward
+    max_num_gen_batches: 8
 actor_rollout_ref:
   actor:
+    # Enables veRL ref_log_prob generation; composer.regularizer owns KL weight.
+    use_kl_loss: true
+    kl_loss_coef: 0.0
+    kl_loss_type: kl
     policy_loss:
       loss_mode: composer
   rollout:
@@ -34,7 +80,10 @@ composer:
   clip_mode: symmetric
   agg_mode: token_mean
   regularizer: kl
-  reg_coef: 0.01
-  unlikeliness_beta: 0.5
+  reg_coef: 0.10
+  unlikeliness_beta: 0.25
   composer_reward_pipeline:
   - unlikeliness
+
+trainer:
+  balance_batch: false

@@ -2,6 +2,15 @@
 # SPO — Spectral Policy Optimization
 # Paper: "SPO: Coloring your Incorrect Reasoning in GRPO"
 # ──────────────────────────────────────────────────────
+# STATUS: STALE / CURRENTLY UNSUPPORTED
+# This file is retained as a paper-mapping sketch only. The RTS reward formula
+# exists, but the repo does not currently compute or inject Reasoning Trajectory
+# Scores (`rts_scores` / `composer_rts_scores`). Without those external
+# trajectory scores, the `rts` reward pipeline is a no-op and this config falls
+# back to ordinary scalar-reward GRPO behavior. Do not use this config for
+# claimed SPO reproduction results until an RTS scorer/pipeline is wired and
+# validated.
+# ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. REWARD: RLAIF reward with Reasoning Trajectory Score (RTS)
 #      r_AIF(y) = 1 if correct
