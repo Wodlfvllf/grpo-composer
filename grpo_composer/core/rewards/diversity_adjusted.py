@@ -22,7 +22,7 @@ from .base import RewardCalculator
 
 
 class DiversityAdjustedRewardCalculator(RewardCalculator):
-    """
+    r"""
     DRA-GRPO: Diversity-Aware Reward Adjustment (paper-faithful)
 
     Formula:
@@ -81,7 +81,7 @@ class DiversityAdjustedRewardCalculator(RewardCalculator):
         adjusted_rewards, _, _ = self.compute_adjustment()
         return adjusted_rewards
 
-        def compute_adjustment(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def compute_adjustment(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return adjusted rewards, diversity weights, and SMI scores."""
         smi_scores = self._calculate_smi()
         diversity_weights = 1.0 / (1.0 + smi_scores + self.epsilon)

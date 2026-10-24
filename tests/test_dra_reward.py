@@ -46,3 +46,20 @@ def test_dra_diversity_adjustment_exposes_weights_and_smi() -> None:
     assert torch.allclose(smi, torch.tensor([[1.0, 1.0]]))
     assert torch.allclose(weights, torch.tensor([[0.5, 0.5]]))
     assert torch.allclose(adjusted, torch.tensor([[1.0, 1.0]]))
+    assert torch.allclose(calculator.compute_rewards(), adjusted)
+
+
+def test_dra_orthogonal_completions_preserve_rewards() -> None:
+    rewards = torch.tensor([[2.0, 1.0], [1.0, 0.0]])
+    embeddings = torch.tensor([
+        [[1.0, 0.0], [0.0, 1.0]],
+        [[0.0, 1.0], [1.0, 0.0]],
+    ])
+    calculator = DiversityAdjustedRewardCalculator(rewards=rewards, embedding=embeddings, epsilon=0.0)
+
+    adjusted, weights, smi = calculator.compute_adjustment()
+
+    assert torch.allclose(smi, torch.zeros_like(rewards))
+    assert torch.allclose(weights, torch.ones_like(rewards))
+    assert torch.allclose(adjusted, rewards)
+    assert torch.allclose(calculator.compute_rewards(), adjusted)
