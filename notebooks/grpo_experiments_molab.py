@@ -233,7 +233,7 @@ def _(
             "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor-cache",
             "TRITON_CACHE_DIR": "/tmp/triton-cache",
         }.items():
-            os.environ.setdefault(_k, _v)
+            os.environ[_k] = _v
             Path(os.environ[_k]).mkdir(parents=True, exist_ok=True)
 
     resolved_repo_root = Path(repo_dir_input.value).expanduser().resolve()
@@ -1323,6 +1323,16 @@ def _(
             f"++trainer.test_freq={-1 if _is_smoke else _plan['test_freq']}",
         ]
         if _is_smoke:
+            _smoke_mini = min(
+                16,
+                int(
+                    _plan["config"]
+                    .get("actor_rollout_ref", {})
+                    .get("actor", {})
+                    .get("ppo_mini_batch_size", 16)
+                ),
+            )
+            _extra_parts.append(f"++actor_rollout_ref.actor.ppo_mini_batch_size={_smoke_mini}")
             _extra_parts.append("++trainer.total_training_steps=2")
         elif _plan["max_steps"] > 0:
             _extra_parts.append(f"++trainer.total_training_steps={_plan['max_steps']}")
