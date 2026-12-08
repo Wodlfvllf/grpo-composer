@@ -156,13 +156,14 @@ def compute_composer_loss(
         # response-level advantage for TIC's trajectory-level objective.
         sequence_advantages = (advantages * response_mask_f).sum(dim=-1) / token_count
 
-        pg_losses1 = -sequence_advantages * trajectory_ratio
-        pg_losses2 = -sequence_advantages * clipped_trajectory_ratio
-        pg_losses = torch.maximum(pg_losses1, pg_losses2)
-
-        if use_dual_clip:
-            pg_losses3 = -sequence_advantages * clip_ratio_c
-            pg_losses = torch.where(sequence_advantages < 0, torch.min(pg_losses3, pg_losses), pg_losses)
+        # TIC-GRPO Eq. (7) (arXiv:2508.02833, main.tex lines 277-279):
+        # Differentiable score-form surrogate with stop-gradient upper-only capped
+        # trajectory ratio sg[min(ρ_{0:T}, 1 + ε_high)] applied for BOTH signs of A_i,
+        # normalized by mean active response length Z_len.
+        capped_trajectory_ratio = clipped_trajectory_ratio.detach()
+        seq_log_prob_sum = (log_prob * response_mask_f).sum(dim=-1)
+        mean_active_len = token_count.mean().detach().clamp(min=1.0)
+        pg_losses = -sequence_advantages * capped_trajectory_ratio * (seq_log_prob_sum / mean_active_len)
 
         if rollout_is_weights is not None:
             rollout_is_weights = _as_tensor(
@@ -184,7 +185,7 @@ def compute_composer_loss(
             pg_losses = pg_losses * rollout_is_weights
 
         pg_loss = pg_losses.mean()
-        pg_clipfrac = torch.gt(pg_losses2, pg_losses1).float().mean()
+        pg_clipfrac = torch.gt(trajectory_ratio, clipped_trajectory_ratio).float().mean()
         trajectory_metrics = {
             "actor/trajectory_ratio_mean": trajectory_ratio.detach().mean().item(),
             "actor/trajectory_ratio_max": trajectory_ratio.detach().max().item(),

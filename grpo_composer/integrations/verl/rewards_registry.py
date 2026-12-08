@@ -347,6 +347,9 @@ def _apply_rank_enhanced_reward_transform(data: Any, config: Any) -> None:
         grp_adjusted = calculator.compute_rewards(grp_rewards, grp_log_probs).squeeze(0)
         adjusted[idx] = grp_adjusted
 
+    # Preserve raw rule correctness before overwriting token_level_rewards with s_rank
+    # so rank_enhanced_grpo advantage clipping uses true rule correctness (Paper Eq. 5).
+    _set_batch_tensor(data, "composer_correctness", sequence_correctness)
     _write_sequence_rewards_as_token_rewards(data, adjusted)
 
 
@@ -375,14 +378,24 @@ def _apply_rts_reward_transform(data: Any, config: Any) -> None:
     if rts_scores.shape[0] != sequence_rewards.shape[0]:
         raise ValueError(f"rts_scores batch mismatch: {rts_scores.shape[0]} vs {sequence_rewards.shape[0]}")
 
-    beta = float(_cfg_get(config, "rts_beta", 5.0))
+    beta = float(_cfg_get(config, "rts_beta", 10.0))
     gamma = float(_cfg_get(config, "rts_gamma", 0.5))
+    all_negative_only = bool(_cfg_get(config, "rts_all_negative_only", True))
     calculator = RTSRewardCalculator(beta=beta, gamma=gamma)
 
-    adjusted = calculator.compute_rewards(
-        correctness=sequence_correctness.unsqueeze(0),
-        rts_scores=rts_scores.to(device=sequence_rewards.device).unsqueeze(0),
-    ).squeeze(0)
+    adjusted = sequence_rewards.clone()
+    groups = _get_uid_groups(data, sequence_rewards.shape[0])
+    for indices in groups.values():
+        idx = torch.tensor(indices, device=sequence_rewards.device, dtype=torch.long)
+        grp_correctness = sequence_correctness[idx]
+        if all_negative_only and bool((grp_correctness > 0.5).any().item()):
+            continue
+        grp_rts = rts_scores.to(device=sequence_rewards.device)[idx]
+        grp_adj = calculator.compute_rewards(
+            correctness=grp_correctness.unsqueeze(0),
+            rts_scores=grp_rts.unsqueeze(0),
+        ).squeeze(0)
+        adjusted[idx] = grp_adj.to(dtype=adjusted.dtype)
     _write_sequence_rewards_as_token_rewards(data, adjusted)
 
 
@@ -507,11 +520,19 @@ def _apply_length_dependent_reward_transform(data: Any, config: Any) -> None:
     calculator = LengthDependentRewardCalculator(alpha=alpha)
 
     lengths = response_mask.sum(dim=-1).long().tolist()
-    responses = [list(range(max(1, int(length)))) for length in lengths]
     labels = sequence_correctness.long().cpu()
+    adjusted = torch.zeros_like(sequence_rewards, dtype=torch.float32)
 
-    adjusted = calculator.compute_rewards(responses=responses, labels=labels).to(sequence_rewards.device)
-    _write_sequence_rewards_as_token_rewards(data, adjusted)
+    # GRPO-LEAD Eq. (3): standardize correct response lengths within each prompt group q.
+    groups = _get_uid_groups(data, sequence_rewards.shape[0])
+    for indices in groups.values():
+        grp_responses = [list(range(max(1, int(lengths[i])))) for i in indices]
+        grp_labels = labels[indices]
+        grp_adjusted = calculator.compute_rewards(responses=grp_responses, labels=grp_labels)
+        idx = torch.tensor(indices, device=sequence_rewards.device, dtype=torch.long)
+        adjusted[idx] = grp_adjusted.to(device=sequence_rewards.device, dtype=torch.float32)
+
+    _write_sequence_rewards_as_token_rewards(data, adjusted.to(dtype=sequence_rewards.dtype))
 
 
 def _apply_diversity_adjusted_reward_transform(data: Any, config: Any, *, tokenizer: Any | None = None) -> None:

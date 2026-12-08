@@ -64,6 +64,40 @@ except Exception as exc:  # pragma: no cover - exercised when verl is absent
 
 from .composer_workers import ComposerActorRolloutRefWorker
 from .trainer import ComposerRayPPOTrainer
+from .utils import _cfg_get, _cfg_get_nested, _to_bool_flag
+
+_REF_DEPENDENT_REGULARIZERS = frozenset({"kl", "weighted_kl", "preference"})
+
+
+def composer_needs_reference_policy(config: Any) -> bool:
+    """Return True when the active composer regularizer requires `ref_log_prob`."""
+    loss_mode = _cfg_get_nested(
+        config, ("actor_rollout_ref", "actor", "policy_loss", "loss_mode"), "vanilla"
+    )
+    if str(loss_mode).strip().lower() != "composer":
+        return False
+
+    composer_cfg = _cfg_get(config, "composer", None)
+    if composer_cfg is None:
+        return False
+
+    regularizer = str(_cfg_get(composer_cfg, "regularizer", "none")).strip().lower()
+    if regularizer not in _REF_DEPENDENT_REGULARIZERS:
+        return False
+
+    try:
+        reg_coef = float(_cfg_get(composer_cfg, "reg_coef", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if reg_coef <= 0.0:
+        return False
+
+    if regularizer in {"kl", "weighted_kl"} and _to_bool_flag(
+        _cfg_get(composer_cfg, "allow_old_log_prob_kl_fallback", False), default=False
+    ):
+        return False
+
+    return True
 
 
 class ComposerTaskRunner(TaskRunner):
@@ -72,6 +106,10 @@ class ComposerTaskRunner(TaskRunner):
     * Substitutes :class:`ComposerActorRolloutRefWorker` for the FSDP
       actor-rollout role so the worker uses :class:`ComposerDataParallelPPOActor`
       and surfaces hidden states from ``compute_log_prob``.
+    * Automatically registers ``Role.RefPolicy`` whenever the composer
+      regularizer requires ``ref_log_prob`` (``kl``, ``weighted_kl``,
+      ``preference`` with ``reg_coef > 0``), even when veRL's native
+      ``actor.use_kl_loss`` flag is left ``False``.
     * Instantiates :class:`ComposerRayPPOTrainer` (which carries the composer
       ``fit`` loop, flow plugins, and Tracking/CSV fallback) instead of the
       upstream :class:`RayPPOTrainer`.
@@ -79,6 +117,13 @@ class ComposerTaskRunner(TaskRunner):
     All other roles (critic, reward model, reference policy) stay on upstream
     workers; composer behavior is concentrated in the actor + trainer.
     """
+
+    def add_ref_policy_worker(self, config, ref_policy_cls):  # type: ignore[override]
+        super().add_ref_policy_worker(config, ref_policy_cls)
+        if Role is not None and Role.RefPolicy not in self.role_worker_mapping:
+            if composer_needs_reference_policy(config):
+                self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
+                self.mapping[Role.RefPolicy] = "global_pool"
 
     def add_actor_rollout_worker(self, config):  # type: ignore[override]
         if config.actor_rollout_ref.actor.strategy in {"fsdp", "fsdp2"}:
@@ -189,4 +234,4 @@ def run(config: Any) -> None:
     return run_ppo(config, task_runner_class=task_runner_class)
 
 
-__all__ = ["ComposerTaskRunner", "run"]
+__all__ = ["ComposerTaskRunner", "composer_needs_reference_policy", "run"]

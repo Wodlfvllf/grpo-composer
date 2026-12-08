@@ -134,7 +134,7 @@ class PreferenceRegularizer(Regularizer):
         ell_ref = (ref_log_probs * mask).sum(dim=-1) / seq_lengths
         log_ratio = ell_theta - ell_ref
 
-        group_losses = []
+        valid_logits: list[torch.Tensor] = []
         zero = log_ratio.sum() * 0.0
 
         for indices in groups:
@@ -146,13 +146,13 @@ class PreferenceRegularizer(Regularizer):
             valid_pairs_mask = reward_diffs > self.delta_reward
 
             if not valid_pairs_mask.any():
-                group_losses.append(zero)
                 continue
 
             log_ratio_diffs = group_log_ratio.unsqueeze(1) - group_log_ratio.unsqueeze(0)
-            z_valid = (log_ratio_diffs * self.beta_dpo)[valid_pairs_mask]
-            group_losses.append(-F.logsigmoid(z_valid).mean())
+            valid_logits.append((log_ratio_diffs * self.beta_dpo)[valid_pairs_mask])
 
-        if not group_losses:
+        if not valid_logits:
             return zero
-        return torch.stack(group_losses).mean()
+        # AMIR-GRPO Sec. 2.2: average over all valid intra-prompt pairs 1 / Σ_q |S(q)|.
+        all_valid_z = torch.cat(valid_logits, dim=0)
+        return -F.logsigmoid(all_valid_z).mean()

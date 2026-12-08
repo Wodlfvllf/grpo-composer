@@ -21,8 +21,59 @@ from .loss_context import (
 from .utils import (
     _as_tensor, 
     _compute_tr_token_weights,
+    _to_bool_flag,
     _validate_tensor_shape,
 )
+
+
+def _resolve_ref_log_prob(
+    log_prob: torch.Tensor,
+    old_log_prob: torch.Tensor,
+    config,
+    kwargs: dict,
+    *,
+    regularizer_name: str,
+) -> torch.Tensor:
+    ref_log_prob = kwargs.get("ref_log_probs")
+    if ref_log_prob is None:
+        ref_log_prob = kwargs.get("ref_log_prob")
+    if ref_log_prob is None:
+        ref_log_prob = kwargs.get("composer_ref_log_probs")
+
+    if ref_log_prob is None:
+        allow_fallback = _to_bool_flag(
+            _config_get(config, "allow_old_log_prob_kl_fallback", False),
+            default=False,
+        )
+        if allow_fallback:
+            return old_log_prob
+        raise ValueError(
+            f"regularizer={regularizer_name!r} requires reference log probabilities (`ref_log_prob`), "
+            "but none were found in the actor batch. Launch via ComposerTaskRunner (which auto-enables "
+            "Role.RefPolicy for KL/preference regularizers) or set `actor_rollout_ref.actor.use_kl_loss=true` "
+            "(with `kl_loss_coef=0.0`). To intentionally regularize against `old_log_prob`, set "
+            "`composer.allow_old_log_prob_kl_fallback=true`."
+        )
+
+    ref_log_prob = _as_tensor(ref_log_prob, name="ref_log_probs", device=log_prob.device)
+    _validate_tensor_shape(ref_log_prob, ndim=(2,), first_dim=log_prob.shape[0], name="ref_log_probs")
+    if ref_log_prob.shape != log_prob.shape:
+        raise ValueError(
+            f"ref_log_probs shape must match log_prob shape, got {ref_log_prob.shape} vs {log_prob.shape}"
+        )
+    return ref_log_prob
+
+
+def _resolve_kl_agg_mode(config, *, default: str) -> str:
+    explicit = _config_get(config, "kl_agg_mode", None)
+    if explicit is not None:
+        return str(explicit)
+    agg_mode = str(_config_get(config, "agg_mode", default)).strip().lower()
+    if agg_mode in {"global_token", "verl_token_mean", "group_learnable", "weighted_token"}:
+        return "global_token"
+    if agg_mode in {"token_sum", "verl_seq_mean_token_sum"}:
+        return "token_sum"
+    return default
 
 
 # ---------------------------------------------------------------------------
@@ -37,21 +88,12 @@ def reg_none(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 
 def reg_kl(log_prob, old_log_prob, response_mask, config, **kwargs):
-    regularizer = KLDivergenceRegularizer()
-    ref_log_prob = kwargs.get("ref_log_probs")
-    if ref_log_prob is None:
-        ref_log_prob = kwargs.get("ref_log_prob")
-    if ref_log_prob is None:
-        ref_log_prob = kwargs.get("composer_ref_log_probs")
-    if ref_log_prob is None:
-        ref_log_prob = old_log_prob
-    else:
-        ref_log_prob = _as_tensor(ref_log_prob, name="ref_log_probs", device=log_prob.device)
-        _validate_tensor_shape(ref_log_prob, ndim=(2,), first_dim=log_prob.shape[0], name="ref_log_probs")
-        if ref_log_prob.shape != log_prob.shape:
-            raise ValueError(
-                f"ref_log_probs shape must match log_prob shape, got {ref_log_prob.shape} vs {log_prob.shape}"
-            )
+    ref_log_prob = _resolve_ref_log_prob(
+        log_prob, old_log_prob, config, kwargs, regularizer_name="kl"
+    )
+    kl_type = str(_config_get(config, "kl_type", "low_var_kl"))
+    kl_agg_mode = _resolve_kl_agg_mode(config, default="token_mean")
+    regularizer = KLDivergenceRegularizer(kl_type=kl_type, agg_mode=kl_agg_mode)
     dummy_rewards = torch.zeros(log_prob.shape[0], device=log_prob.device)
     return regularizer.compute_regularization(
         log_probs=log_prob,
@@ -62,21 +104,11 @@ def reg_kl(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 
 def reg_weighted_kl(log_prob, old_log_prob, response_mask, config, **kwargs):
-    regularizer = WeightedKLDivergenceRegularizer()
-    ref_log_prob = kwargs.get("ref_log_probs")
-    if ref_log_prob is None:
-        ref_log_prob = kwargs.get("ref_log_prob")
-    if ref_log_prob is None:
-        ref_log_prob = kwargs.get("composer_ref_log_probs")
-    if ref_log_prob is None:
-        ref_log_prob = old_log_prob
-    else:
-        ref_log_prob = _as_tensor(ref_log_prob, name="ref_log_probs", device=log_prob.device)
-        _validate_tensor_shape(ref_log_prob, ndim=(2,), first_dim=log_prob.shape[0], name="ref_log_probs")
-        if ref_log_prob.shape != log_prob.shape:
-            raise ValueError(
-                f"ref_log_probs shape must match log_prob shape, got {ref_log_prob.shape} vs {log_prob.shape}"
-            )
+    ref_log_prob = _resolve_ref_log_prob(
+        log_prob, old_log_prob, config, kwargs, regularizer_name="weighted_kl"
+    )
+    kl_agg_mode = str(_config_get(config, "kl_agg_mode", "global_token"))
+    regularizer = WeightedKLDivergenceRegularizer(agg_mode=kl_agg_mode)
 
     weights = kwargs.get("tr_token_weights")
     if weights is not None:
@@ -156,59 +188,61 @@ def reg_preference(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 
 def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
-    alpha = _config_get(config, "info_alpha", 1.0)
-    detach_ori_entropy = str(_config_get(config, "info_detach_ori_entropy", True)).lower() not in {"0", "false", "no", "off"}
+    alpha = float(_config_get(config, "info_alpha", 0.5))
+    entropy_full = kwargs.get("entropy")
+    # Default detach_ori_entropy=False when full-vocab categorical entropy is available (Paper Eq. 2 & 18),
+    # and True only when falling back to sampled-action NLL.
+    default_detach = entropy_full is None
+    detach_ori_entropy = _to_bool_flag(
+        _config_get(config, "info_detach_ori_entropy", default_detach),
+        default=default_detach,
+    )
     regularizer = MutualInformationRegularizer(alpha=alpha, detach_ori_entropy=detach_ori_entropy)
 
     # Info-GRPO Dynamic Hook Path:
-    # If we are using the info_grpo hook, log_prob contains 2G sequences per prompt.
-    # The first G are original (T_ori), the second G are augmented (T_aug).
-    # We can perform surgery here to split them, avoiding the need for explicit augmented tensors!
+    # log_prob (and optional full-vocab entropy) contains 2G sequences per prompt:
+    # first G are original (T_ori), second G are seed-augmented (T_aug).
     is_info_grpo = _config_get(config, "composer_flow", "") == "info_grpo"
-    
+
     if is_info_grpo:
-        # Get the total group size (e.g. 8)
-        G_total = int(kwargs.get("rollout_n", kwargs.get("n", 8))) # Passed via loss_extra_kwargs
+        G_total = int(kwargs.get("rollout_n", kwargs.get("n", 8)))
         if G_total <= 1 or G_total % 2 != 0:
             raise ValueError(
                 "regularizer='mutual_info' requires even rollout.n > 1: "
                 f"total original + augmented trajectories, got {G_total}"
             )
-        
-        # log_prob shape: (B_micro, T)
-        # Because veRL uses interleave=True, the B_micro dimension is naturally grouped by prompt.
+
         B_micro = log_prob.shape[0]
-        
-        # Ensure it perfectly divides into prompts
         if B_micro % G_total != 0:
             raise ValueError(
                 f"Microbatch size ({B_micro}) must be cleanly divisible by rollout.n ({G_total}) "
                 "for dynamic Info-GRPO mutual info splitting."
             )
-            
+
         B_prompts = B_micro // G_total
         G = G_total // 2
-        
-        # Reshape to (B_prompts, G_total, T), then split the G_total dimension in half!
-        # log_prob is (B_micro, T) -> (B_prompts, 2G, T)
+
         lp_reshaped = log_prob.view(B_prompts, G_total, -1)
         mask_reshaped = response_mask.view(B_prompts, G_total, -1)
-        
+
         T_dim = lp_reshaped.shape[2]
-        # print(lp_reshaped)
-        # print(lp_reshaped.shape)
         log_probs_ori = lp_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
         mask_ori = mask_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
-        
+
         log_probs_aug = lp_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
         mask_aug = mask_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
-        
-        # Replace the active tensors with ONLY the ori halves for the computation, 
-        # so the regularizer sees exactly G trajectories!
+
+        entropy_ori = None
+        entropy_aug = None
+        if isinstance(entropy_full, torch.Tensor) and entropy_full.shape == log_prob.shape:
+            ent_reshaped = entropy_full.view(B_prompts, G_total, T_dim)
+            entropy_ori = ent_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
+            entropy_aug = ent_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
+
         active_log_prob = log_probs_ori
         active_response_mask = mask_ori
         active_old_log_prob = old_log_prob.view(B_prompts, G_total, T_dim)[:, :G, :].reshape(B_prompts * G, T_dim)
-        
+
     else:
         raise ValueError("regularizer='mutual_info' requires G_total to be even for dynamic Info-GRPO mutual info splitting.")
 
@@ -218,6 +252,8 @@ def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
         mask=active_response_mask,
         log_probs_aug=log_probs_aug,
         mask_aug=mask_aug,
+        entropy=entropy_ori,
+        entropy_aug=entropy_aug,
         return_metrics=True,
     )
 

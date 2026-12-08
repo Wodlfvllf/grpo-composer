@@ -29,8 +29,8 @@
 
 algorithm:
   adv_estimator: rank_enhanced_grpo
-  rank_xi_minus: -0.5
-  rank_xi_plus: 0.5
+  rank_xi_minus: -0.001
+  rank_xi_plus: 0.001
 
 actor_rollout_ref:
   actor:
@@ -43,12 +43,12 @@ composer:
   clip_ratio: 0.2
   clip_mode: symmetric
   agg_mode: token_mean
-  regularizer: kl
-  reg_coef: 0.01
+  regularizer: none
+  reg_coef: 0.0
   composer_reward_pipeline:
     - rank
   ranking_type: heuristic      # stale placeholder; paper requires RRM + hierarchical re-ranking
-  ranking_method: weight       # weight|supplement|reward
+  ranking_method: supplement   # supplement (HRR) | reward (PRR)
   ranking_tau: 0.1
 
 

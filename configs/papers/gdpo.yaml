@@ -46,9 +46,10 @@ composer:
   clip_mode: asymmetric
   clip_ratio_low: 0.2
   clip_ratio_high: 0.28
-  agg_mode: token_mean
-  regularizer: none
-  reg_coef: 0.0
+  agg_mode: global_token
+  regularizer: kl
+  kl_type: mse
+  reg_coef: 0.0005
   composer_reward_pipeline:
   - multi_reward
   multi_reward_source: gdpo_math

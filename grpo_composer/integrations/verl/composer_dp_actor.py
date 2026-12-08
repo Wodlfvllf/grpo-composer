@@ -327,14 +327,16 @@ else:
                 if isinstance(composer_cfg, Mapping):
                     agg_mode = composer_cfg.get("agg_mode")
 
-                # λ-GRPO learnable aggregation module ─────────────────────
+                # λ-GRPO learnable aggregation module (dedicated SGD optimizer, Paper Sec. 2.3) ──
                 if agg_mode == "group_learnable":
                     from grpo_composer.core.aggregation.group_learnable import GroupLearnableAggregation
 
-                    lambda_init = float(_cfg_get(self.config, "lambda_init", 0.0))
-                    lambda_r = float(_cfg_get(self.config, "lambda_r", 0.1111))
-                    lambda_learnable = bool(_cfg_get(self.config, "lambda_learnable", False))
-                    lambda_lr = float(_cfg_get(self.config, "lambda_lr", 0.1))
+                    lambda_init = float(_cfg_get(composer_cfg, "lambda_init", _cfg_get(self.config, "lambda_init", 0.0)))
+                    lambda_r = float(_cfg_get(composer_cfg, "lambda_r", _cfg_get(self.config, "lambda_r", 0.1111)))
+                    lambda_learnable = bool(
+                        _cfg_get(composer_cfg, "lambda_learnable", _cfg_get(self.config, "lambda_learnable", False))
+                    )
+                    lambda_lr = float(_cfg_get(composer_cfg, "lambda_lr", _cfg_get(self.config, "lambda_lr", 0.1)))
 
                     module_spec = (lambda_init, lambda_r, lambda_learnable, lambda_lr)
                     module = getattr(self, "_composer_group_learnable_module", None)
@@ -346,7 +348,7 @@ else:
                         )
                         setattr(self, "_composer_group_learnable_module", module)
                         setattr(self, "_composer_group_learnable_spec", module_spec)
-                        setattr(self, "_composer_group_learnable_opt_registered", False)
+                        setattr(self, "_composer_lambda_optimizer", None)
 
                     if lambda_learnable and isinstance(getattr(module, "lambda_", None), torch.nn.Parameter):
                         try:
@@ -356,38 +358,23 @@ else:
 
                         if module.lambda_.device != actor_device:
                             module.lambda_ = torch.nn.Parameter(module.lambda_.detach().to(actor_device))
-                            setattr(self, "_composer_group_learnable_opt_registered", False)
+                            setattr(self, "_composer_lambda_optimizer", None)
 
-                        already_in_optimizer = False
-                        for param_group in self.actor_optimizer.param_groups:
-                            for param in param_group.get("params", []):
-                                if param is module.lambda_:
-                                    already_in_optimizer = True
-                                    break
-                            if already_in_optimizer:
-                                break
-
-                        if already_in_optimizer:
-                            setattr(self, "_composer_group_learnable_opt_registered", True)
-
-                        if not bool(getattr(self, "_composer_group_learnable_opt_registered", False)):
-                            self.actor_optimizer.add_param_group(
-                                {
-                                    "params": [module.lambda_],
-                                    "lr": lambda_lr,
-                                    "weight_decay": 0.0,
-                                }
+                        if getattr(self, "_composer_lambda_optimizer", None) is None:
+                            setattr(
+                                self,
+                                "_composer_lambda_optimizer",
+                                torch.optim.SGD([module.lambda_], lr=lambda_lr, weight_decay=0.0),
                             )
-                            setattr(self, "_composer_group_learnable_opt_registered", True)
                             if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
                                 print(
-                                    "[composer-debug] Registered learnable lambda with actor optimizer: "
+                                    "[composer-debug] Created dedicated SGD optimizer for learnable lambda: "
                                     f"lambda_init={lambda_init} lambda_r={lambda_r} lambda_lr={lambda_lr}"
                                 )
 
                     batch_context["composer_group_learnable_module"] = module
 
-                # DARO learnable aggregation module ───────────────────────
+                # DARO learnable aggregation module (dedicated AdamW optimizer, lr=1e-3, Paper Sec. 4.1) ──
                 if agg_mode == "difficulty_weighted":
                     from grpo_composer.core.aggregation.difficulty_weighted import DifficultyWeightedAggregation
 
@@ -395,8 +382,9 @@ else:
                     weight_c = float(_cfg_get(composer_cfg, "difficulty_weight_c", 1.0))
                     learnable = bool(_cfg_get(composer_cfg, "difficulty_weight_learnable", True))
                     init_weight = float(_cfg_get(composer_cfg, "difficulty_weight_init", 1.0))
+                    difficulty_lr = float(_cfg_get(composer_cfg, "difficulty_weight_lr", 1e-3))
 
-                    module_spec = (num_bins, weight_c, learnable, init_weight)
+                    module_spec = (num_bins, weight_c, learnable, init_weight, difficulty_lr)
                     module = getattr(self, "_composer_difficulty_agg_module", None)
                     if module is None or getattr(self, "_composer_difficulty_agg_spec", None) != module_spec:
                         module = DifficultyWeightedAggregation(
@@ -407,7 +395,7 @@ else:
                         )
                         setattr(self, "_composer_difficulty_agg_module", module)
                         setattr(self, "_composer_difficulty_agg_spec", module_spec)
-                        setattr(self, "_composer_difficulty_agg_opt_registered", False)
+                        setattr(self, "_composer_difficulty_optimizer", None)
 
                     if learnable and getattr(module, "weight_params", None) is not None:
                         try:
@@ -419,27 +407,18 @@ else:
                             module.weight_params = torch.nn.Parameter(
                                 module.weight_params.detach().to(actor_device)
                             )
-                            setattr(self, "_composer_difficulty_agg_opt_registered", False)
+                            setattr(self, "_composer_difficulty_optimizer", None)
 
-                        already_in_optimizer = False
-                        for param_group in self.actor_optimizer.param_groups:
-                            for param in param_group.get("params", []):
-                                if param is module.weight_params:
-                                    already_in_optimizer = True
-                                    break
-                            if already_in_optimizer:
-                                break
-
-                        if already_in_optimizer:
-                            setattr(self, "_composer_difficulty_agg_opt_registered", True)
-
-                        if not bool(getattr(self, "_composer_difficulty_agg_opt_registered", False)):
-                            self.actor_optimizer.add_param_group({"params": [module.weight_params]})
-                            setattr(self, "_composer_difficulty_agg_opt_registered", True)
+                        if getattr(self, "_composer_difficulty_optimizer", None) is None:
+                            setattr(
+                                self,
+                                "_composer_difficulty_optimizer",
+                                torch.optim.AdamW([module.weight_params], lr=difficulty_lr, weight_decay=0.0),
+                            )
                             if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
                                 print(
-                                    "[composer-debug] Registered learnable DARO weights with actor optimizer: "
-                                    f"num_bins={num_bins}"
+                                    "[composer-debug] Created dedicated AdamW optimizer for DARO weights: "
+                                    f"num_bins={num_bins} lr={difficulty_lr}"
                                 )
 
                     batch_context["composer_difficulty_agg_module"] = module
@@ -730,7 +709,17 @@ else:
                             )
                             micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
 
+                        aux_optimizers = [
+                            opt
+                            for opt in (
+                                getattr(self, "_composer_lambda_optimizer", None),
+                                getattr(self, "_composer_difficulty_optimizer", None),
+                            )
+                            if opt is not None
+                        ]
                         self.actor_optimizer.zero_grad()
+                        for aux_opt in aux_optimizers:
+                            aux_opt.zero_grad()
 
                         for micro_batch in micro_batches:
                             micro_batch = micro_batch.to(get_device_id())
@@ -860,7 +849,11 @@ else:
                             entropy_coeff = float(getattr(self.config, "entropy_coeff", 0.0))
                             loss_agg_mode = getattr(self.config, "loss_agg_mode", "token-mean")
                             calculate_entropy_cfg = bool(getattr(self.config, "calculate_entropy", False))
-                            calculate_entropy = calculate_entropy_cfg or (entropy_coeff != 0)
+                            calculate_entropy = (
+                                calculate_entropy_cfg
+                                or (entropy_coeff != 0)
+                                or (regularizer_name == "mutual_info")
+                            )
 
                             if self.config.use_dynamic_bsz:
                                 loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
@@ -924,6 +917,8 @@ else:
                             if ref_log_prob is not None:
                                 loss_extra_kwargs["ref_log_prob"] = ref_log_prob
                                 loss_extra_kwargs["composer_ref_log_probs"] = ref_log_prob
+                            if entropy is not None:
+                                loss_extra_kwargs["entropy"] = entropy
 
                             if daro_enabled:
                                 mu_id_row = model_inputs.get("daro_mu_id_row", None)
@@ -1033,7 +1028,15 @@ else:
                                 if entropy_coeff != 0:
                                     policy_loss -= entropy_agg * entropy_coeff
 
-                            if self.config.use_kl_loss:
+                            reg_coef_val = float(_cfg_get(composer_cfg, "reg_coef", 0.0) or 0.0)
+                            composer_owns_kl = (
+                                regularizer_name in {"kl", "weighted_kl"} and reg_coef_val > 0.0
+                            )
+                            if composer_owns_kl:
+                                if "actor/reg_term" in pg_metrics:
+                                    metrics["actor/kl_loss"] += float(pg_metrics["actor/reg_term"]) * loss_scale_factor
+                                micro_batch_metrics["actor/kl_coef"] = reg_coef_val
+                            elif self.config.use_kl_loss:
                                 ref_log_prob = model_inputs["ref_log_prob"]
                                 kld = kl_penalty(
                                     logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
@@ -1054,7 +1057,22 @@ else:
                             append_to_dict(metrics, micro_batch_metrics)
                             micro_debug_idx += 1
 
+                        scaler_scale = float(self.scaler.get_scale()) if self.scaler is not None else 1.0
                         grad_norm = self._optimizer_step()
+                        if aux_optimizers and bool(torch.isfinite(grad_norm).item()):
+                            for aux_opt in aux_optimizers:
+                                for group in aux_opt.param_groups:
+                                    for param in group.get("params", []):
+                                        if param.grad is None:
+                                            continue
+                                        if self.scaler is not None and scaler_scale > 0.0:
+                                            param.grad.div_(scaler_scale)
+                                        if torch.distributed.is_available() and torch.distributed.is_initialized():
+                                            torch.distributed.all_reduce(
+                                                param.grad, op=torch.distributed.ReduceOp.AVG
+                                            )
+                                aux_opt.step()
+                                aux_opt.zero_grad()
                         mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                         append_to_dict(metrics, mini_batch_metrics)
 

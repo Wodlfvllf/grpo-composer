@@ -8,13 +8,13 @@ correct reasoning segments in WRONG answers. RTS is computed externally
 (by prompting a stronger model to identify the first mistake).
 
 Formula (Paper Eq. 2):
-    r_AIF(y) = 1,                                    if y is correct
-             = 1 / (1 + exp(β × (RTS(y) - γ))),     otherwise
+    r_SGPO(y) = 1,                                     if y is correct
+              = 1 / (1 + exp(-β × (RTS(y) - γ))),     otherwise
 
 Where:
-    - RTS(y) ∈ [0, 1]: ratio of correct reasoning length to total length
-    - β > 0: scale intensity (sharper sigmoid)
-    - γ > 0: scale threshold (shift inflection point)
+    - RTS(y) ∈ [0, 1]: ratio of valid reasoning steps before the first error
+    - β > 0: scale intensity (sharper sigmoid; paper default: 10.0)
+    - γ > 0: scale threshold (shift inflection point; paper default: 0.5)
 
 This ensures incorrect answers with more correct reasoning get higher
 (but still < 1) rewards, providing informative gradient signal even for
@@ -36,10 +36,10 @@ class RTSRewardCalculator:
 
     Args:
         beta: Scale intensity — larger = sharper sigmoid (default: 5.0)
-        gamma: Scale threshold — sigmoid inflection point (default: 0.5)
+         gamma: Scale threshold — sigmoid inflection point (default: 0.5)
     """
 
-    def __init__(self, beta: float = 5.0, gamma: float = 0.5):
+    def __init__(self, beta: float = 10.0, gamma: float = 0.5):
         self.beta = beta
         self.gamma = gamma
 
@@ -59,12 +59,12 @@ class RTSRewardCalculator:
             rewards: (B, G) RLAIF rewards
 
         For correct answers: r = 1
-        For wrong answers: r = 1 / (1 + exp(β × (RTS - γ)))
-            High RTS (good reasoning, wrong answer): reward → sigmoid value
-            Low RTS (bad reasoning, wrong answer): reward → lower value
+        For wrong answers: r = 1 / (1 + exp(-β × (RTS - γ)))
+            High RTS (good reasoning, wrong answer): higher sigmoid reward
+            Low RTS (bad reasoning, wrong answer): lower sigmoid reward
         """
-        # Sigmoid reward for wrong answers
-        sigmoid_reward = 1.0 / (1.0 + torch.exp(self.beta * (rts_scores - self.gamma)))
+        # Monotone increasing logistic reward in RTS (Paper Eq. 2: -β)
+        sigmoid_reward = 1.0 / (1.0 + torch.exp(-self.beta * (rts_scores - self.gamma)))
 
         # Correct → 1, Wrong → sigmoid(RTS)
         rewards = torch.where(

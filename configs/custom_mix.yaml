@@ -68,6 +68,8 @@ composer:
   agg_mode: "token_mean"
   regularizer: "kl"
   reg_coef: 0.01
+  # kl_type: "low_var_kl"   # low_var_kl (k3, Schulman default) | k3+ | mse (k2) | abs | kl (k1)
+  # kl_agg_mode: "token_mean"  # token_mean | global_token | token_sum (defaults to match agg_mode)
 
   # Base clipping knobs
   clip_ratio: 0.2

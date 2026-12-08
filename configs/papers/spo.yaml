@@ -47,7 +47,8 @@ composer:
   agg_mode: token_mean
   regularizer: kl
   reg_coef: 0.01
-  rts_beta: 5.0
+  rts_beta: 10.0
   rts_gamma: 0.5
+  rts_all_negative_only: true
   composer_reward_pipeline:
   - rts

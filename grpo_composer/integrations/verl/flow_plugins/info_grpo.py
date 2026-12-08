@@ -67,20 +67,22 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
 
     composer_cfg = composer_cfg or {}
     num_latents = _coerce_positive_int(composer_cfg.get("info_num_latents", 10), default=10, name="info_num_latents")
-    seed_template = str(composer_cfg.get("info_seed_template", "\nLatent Seed: {z}"))
+    seed_template = str(composer_cfg.get("info_seed_template", "\nChoosing random seed {z}..."))
 
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
-    seed_tokens_list: list[list[int]] = []
-    latent_ids: list[int] = []
+    # Info-GRPO Algorithm 1: sample z^(i) ~ Uniform({1, ..., K_z}) independently per augmented rollout.
+    aug_seed_tokens: dict[tuple[int, int], list[int]] = {}
+    aug_latent_ids: dict[tuple[int, int], int] = {}
     max_add_len = 0
-    for _ in range(B):
-        z = random.randrange(num_latents)
-        latent_ids.append(z)
-        seed_str = seed_template.format(z=z)
-        encoded = tokenizer.encode(seed_str, add_special_tokens=False)
-        seed_tokens_list.append(encoded)
-        max_add_len = max(max_add_len, len(encoded))
+    for b in range(B):
+        for g in range(G, G_total):
+            z = random.randint(1, num_latents)
+            aug_latent_ids[(b, g)] = z
+            seed_str = seed_template.format(z=z)
+            encoded = tokenizer.encode(seed_str, add_special_tokens=False)
+            aug_seed_tokens[(b, g)] = encoded
+            max_add_len = max(max_add_len, len(encoded))
 
     if max_add_len == 0:
         return batch
@@ -96,8 +98,8 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
     )
 
     # Place active tokens at the right edge to keep safe left-padding for generation.
+    new_raw_prompt_ids: list[list[int]] = []
     for b in range(B):
-        seed_tokens = seed_tokens_list[b]
         for g in range(G_total):
             idx = b * G_total + g
             row_ids = input_ids[idx]
@@ -107,11 +109,13 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
             if g < G:
                 final_ids = active_ids
             else:
+                seed_tokens = aug_seed_tokens[(b, g)]
                 seed_tensor = torch.tensor(
                     seed_tokens, dtype=row_ids.dtype, device=row_ids.device
                 )
                 final_ids = torch.cat([active_ids, seed_tensor])
 
+            new_raw_prompt_ids.append(final_ids.detach().cpu().tolist())
             L = len(final_ids)
             new_input_ids[idx, -L:] = final_ids
             new_attention_mask[idx, -L:] = 1
@@ -134,10 +138,13 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
         for g in range(G_total):
             is_augmented = g >= G
             info_is_augmented.append(is_augmented)
-            info_latent_id.append(latent_ids[b] if is_augmented else -1)
+            info_latent_id.append(aug_latent_ids[(b, g)] if is_augmented else -1)
 
     non_tensor_batch = getattr(batch, "non_tensor_batch", None)
     if non_tensor_batch is not None:
+        if "raw_prompt_ids" in non_tensor_batch:
+            non_tensor_batch["raw_prompt_ids"] = np.empty(len(new_raw_prompt_ids), dtype=object)
+            non_tensor_batch["raw_prompt_ids"][:] = new_raw_prompt_ids
         non_tensor_batch["info_is_augmented"] = np.asarray(info_is_augmented, dtype=bool)
         non_tensor_batch["info_latent_id"] = np.asarray(info_latent_id, dtype=np.int64)
 

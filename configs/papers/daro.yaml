@@ -22,20 +22,24 @@ algorithm:
   adv_estimator: grpo
 actor_rollout_ref:
   actor:
+    use_dynamic_bsz: false
+    shuffle: false
+    ppo_micro_batch_size_per_gpu: 8
     policy_loss:
       loss_mode: composer
   rollout:
-    # Compute-scaled default; increase if reproducing a paper setting with larger groups.
-    n: 4
+    # Paper default K=8 (7 active non-endpoint pass-rate bins k/K for k=1..7).
+    n: 8
 composer:
   clip_ratio: 0.2
-  clip_mode: symmetric
+  clip_mode: asymmetric
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
   agg_mode: difficulty_weighted
   regularizer: none
   reg_coef: 0.0
-  # Difficulty bin count is a recipe choice. Endpoint groups are excluded by
-  # the DARO row-context path, not by changing this number.
-  difficulty_bins: 10
+  difficulty_bins: 8
   difficulty_weight_c: 1.0
+  difficulty_weight_lr: 1e-3
 trainer:
   balance_batch: false

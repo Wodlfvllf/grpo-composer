@@ -37,7 +37,7 @@
 
 algorithm:
   adv_estimator: stratified_grpo
-  stratified_alpha: 1.0
+  stratified_alpha: 0.8
 actor_rollout_ref:
   actor:
     policy_loss:
@@ -47,4 +47,4 @@ composer:
   clip_mode: symmetric
   agg_mode: token_mean
   regularizer: kl
-  reg_coef: 0.01
+  reg_coef: 0.001

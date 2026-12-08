@@ -10,6 +10,10 @@ algorithm:
 
 actor_rollout_ref:
   actor:
+    # Instantiate veRL's reference policy for ref_log_prob; composer owns KL weight.
+    use_kl_loss: true
+    kl_loss_coef: 0.0
+    kl_loss_type: low_var_kl
     policy_loss:
       loss_mode: "composer"
   rollout:
@@ -18,6 +22,7 @@ composer:
   clip_mode: "symmetric"           # Standard PPO clip(ρ, 1-ε, 1+ε)
   clip_ratio: 0.2
   agg_mode: "token_mean"           # (1/G) Σ_i (1/|o_i|) Σ_t
-  regularizer: "kl"               # Standard forward KL
-  reg_coef: 0.01                   # β = 0.01
+  regularizer: "kl"                # Schulman k3 (`low_var_kl`) per-sequence KL (DeepSeekMath Eq. 3 & 4)
+  kl_type: "low_var_kl"
+  reg_coef: 0.01                   # β = 0.01 (DeepSeekMath paper used β = 0.04)
 

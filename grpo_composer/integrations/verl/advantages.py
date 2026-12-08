@@ -126,9 +126,6 @@ def _compute_groupwise(
     return out
 
 
-# Persistent instance to maintain KRPO filter state across steps.
-_kalman_fn: Optional[KalmanAdvantageFunction] = None
-
 @register_adv_est("rank_enhanced_grpo")
 def compute_rank_enhanced_advantage(
     token_level_rewards: torch.Tensor,
@@ -142,17 +139,34 @@ def compute_rank_enhanced_advantage(
     scores = _sequence_scores(token_level_rewards, response_mask)
     group_indices = _collect_group_indices(index, scores.shape[0])
 
-    xi_minus = _config_get(config, "rank_xi_minus", -0.5)
-    xi_plus = _config_get(config, "rank_xi_plus", 0.5)
-    
+    xi_minus = float(_config_get(config, "rank_xi_minus", -1e-3))
+    xi_plus = float(_config_get(config, "rank_xi_plus", 1e-3))
+
+    raw_correctness = _resolve_optional_tensor(
+        kwargs,
+        ("correctness", "composer_correctness"),
+    )
+    correctness_vec: Optional[torch.Tensor] = None
+    if raw_correctness is not None:
+        correctness_t = _as_tensor(raw_correctness, device=scores.device, name="correctness", dtype=scores.dtype)
+        if correctness_t.ndim == 2:
+            correctness_t = correctness_t.mean(dim=-1)
+        _validate_batch_aligned_tensor(correctness_t, scores.shape[0], name="correctness", expected_ndim=(1,))
+        correctness_vec = (correctness_t > 0.5).to(dtype=scores.dtype)
+
     fn = AdvantageClipping(xi_minus=xi_minus, xi_plus=xi_plus, eps=epsilon)
 
-    def _clip_group(group_scores: torch.Tensor) -> torch.Tensor:
-        group_correctness = (group_scores > 0).to(dtype=group_scores.dtype)
-        return fn.compute_advantages(group_scores, group_correctness)
-
     with torch.no_grad():
-        sequence_adv = _compute_groupwise(scores, group_indices, _clip_group)
+        sequence_adv = torch.zeros_like(scores)
+        for indices in group_indices.values():
+            idx = torch.tensor(indices, device=scores.device, dtype=torch.long)
+            group_scores = scores[idx].unsqueeze(0)
+            if correctness_vec is not None:
+                group_correctness = correctness_vec[idx].unsqueeze(0)
+            else:
+                group_correctness = (group_scores > 0).to(dtype=group_scores.dtype)
+            group_adv = fn.compute_advantages(group_scores, group_correctness)
+            sequence_adv[idx] = group_adv.squeeze(0)
     return _broadcast_sequence_advantages(sequence_adv, response_mask)
 
 @register_adv_est("difficulty_aware_grpo")
@@ -222,16 +236,23 @@ def compute_kalman_advantage(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_inputs(token_level_rewards, response_mask, index)
     scores = _sequence_scores(token_level_rewards, response_mask)
+    group_indices = _collect_group_indices(index, scores.shape[0])
 
-    global _kalman_fn
-    Q = _config_get(config, "kalman_Q", 1e-4)
-    R = _config_get(config, "kalman_R", 1.0)
-    if _kalman_fn is None:
-        _kalman_fn = KalmanAdvantageFunction(process_noise=Q, measurement_noise=R, epsilon=epsilon)
+    Q = float(_config_get(config, "kalman_Q", 1e-5))
+    R = float(_config_get(config, "kalman_R", 1e-2))
+    init_x = float(_config_get(config, "kalman_init_x", 0.0))
+    init_P = float(_config_get(config, "kalman_init_P", 1.0))
+    fn = KalmanAdvantageFunction(
+        process_noise=Q,
+        measurement_noise=R,
+        epsilon=epsilon,
+        init_x=init_x,
+        init_P=init_P,
+    )
 
-    # KRPO baseline is global/stateful; no group padding needed.
+    # KRPO (arXiv:2505.07527): run 1D Kalman filter sequentially over rollouts i=1..G per prompt, reset per prompt.
     with torch.no_grad():
-        sequence_adv = _kalman_fn.compute_advantages(scores.unsqueeze(0)).squeeze(0)
+        sequence_adv = _compute_groupwise(scores, group_indices, fn.compute_advantages)
     return _broadcast_sequence_advantages(sequence_adv, response_mask)
 
 
@@ -435,8 +456,9 @@ def compute_novelty_sharpened_advantage(
     scores = _sequence_scores(token_level_rewards, response_mask)
     group_indices = _collect_group_indices(index, scores.shape[0])
 
-    lam = _config_get(config, "novelty_lambda", 1.0)
-    kappa = _config_get(config, "novelty_kappa", 1.0)
+    lam = float(_config_get(config, "novelty_lambda", 2.5))
+    kappa = float(_config_get(config, "novelty_kappa", 0.5))
+    full_reward_threshold = float(_config_get(config, "novelty_full_reward_threshold", 1.0))
 
     old_log_probs = _resolve_optional_tensor(
         kwargs,
@@ -461,13 +483,19 @@ def compute_novelty_sharpened_advantage(
                 f"old_log_probs must match token shape {token_level_rewards.shape}, got {old_log_probs.shape}"
             )
 
-        fn = NoveltySharpeningAdvantageFunction(lambda_novelty=lam, kappa_clip=kappa, epsilon=epsilon)
+        fn = NoveltySharpeningAdvantageFunction(
+            lambda_novelty=lam,
+            kappa_clip=kappa,
+            full_reward_threshold=full_reward_threshold,
+            epsilon=epsilon,
+        )
         sequence_adv = torch.zeros_like(scores)
         for indices in group_indices.values():
             idx = torch.tensor(indices, device=scores.device, dtype=torch.long)
             group_scores = scores[idx].unsqueeze(0)
             group_llk = old_log_probs[idx].unsqueeze(0)
-            group_adv = fn.compute_advantages(group_scores, group_llk)
+            group_mask = response_mask[idx].unsqueeze(0)
+            group_adv = fn.compute_advantages(group_scores, group_llk, response_mask=group_mask)
             if group_adv.ndim != 2 or group_adv.shape != group_scores.shape:
                 raise ValueError(
                     "NoveltySharpeningAdvantageFunction returned invalid shape "

@@ -63,12 +63,14 @@ class StratifiedAdvantageFunction(AdvantageFunction):
         """
         B, G = rewards.shape
 
-        # Global normalization (GN) — standard GRPO
+        # Global normalization (GN) — population std (Paper Eq. 4)
         global_mean = rewards.mean(dim=-1, keepdim=True)
-        global_std = rewards.std(dim=-1, keepdim=True) + self.epsilon
+        global_std = rewards.std(dim=-1, unbiased=False, keepdim=True) + self.epsilon
         a_gn = (rewards - global_mean) / global_std
 
-        # Stratified normalization (SAN) — per-stratum
+        # Stratified normalization (SAN) — per-stratum population std (Paper Eq. 2)
+        # Using unbiased=False ensures singleton strata (n_k = 1) yield sigma_k = 0 -> A_SAN = 0
+        # instead of NaN, smoothly falling back to (1 - alpha) * A_GN.
         a_san = torch.zeros_like(rewards)
 
         for b in range(B):
@@ -80,7 +82,7 @@ class StratifiedAdvantageFunction(AdvantageFunction):
                 stratum_rewards = r[mask]
 
                 mu_k = stratum_rewards.mean()
-                sigma_k = stratum_rewards.std() + self.epsilon
+                sigma_k = stratum_rewards.std(unbiased=False) + self.epsilon
                 a_san[b, mask] = (stratum_rewards - mu_k) / sigma_k
 
         # Blended advantage

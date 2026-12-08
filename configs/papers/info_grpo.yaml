@@ -48,13 +48,13 @@ composer:
   clip_mode: symmetric
   agg_mode: token_mean
   regularizer: mutual_info
-  info_alpha: 1.0
-  # Stop-gradient on H(T_ori) keeps the unstable marginal-entropy term as an
-  # anchor while the stable conditional-entropy term supplies the gradient.
-  info_detach_ori_entropy: true
+  info_alpha: 0.5
+  # Full-vocab categorical token Shannon entropies are differentiated directly
+  # per Info-GRPO Eq. (2) & Eq. (18) (no stop-gradient needed).
+  info_detach_ori_entropy: false
   info_num_latents: 10
-  info_seed_template: "\nLatent Seed: {z}"
-  reg_coef: 0.1
+  info_seed_template: "\nChoosing random seed {z}..."
+  reg_coef: 0.005
   composer_flow: info_grpo
 
 trainer:

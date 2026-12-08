@@ -6,7 +6,7 @@ to encourage diversity in valid responses.
 
 Formula:
     f_v(o) = count(o_i == v) / count(o_i in V)
-    R(o)_i = 1 - |f_{o_i} - 1/L|,  if o_i in V
+    R(o)_i = 1 - (f_{o_i} - 1/L),   if o_i in V
            = -1,                    otherwise
 
 Where:
@@ -76,14 +76,14 @@ class FrequencyAwareRewardCalculator(RewardCalculator):
         """
         Compute frequency-aware reward for a single completion.
         
-        R(o)_i = 1 - |f_{o_i} - 1/L|,  if o_i in V
-               = -1,                    otherwise
+        R(o)_i = 1 - (f_{o_i} - 1/L),  if o_i in V
+               = -1,                   otherwise
         """
         if completion not in self.valid_set:
             return self.invalid_penalty
         
         f_oi = self._compute_frequency(completion)
-        return 1.0 - abs(f_oi - self.u)
+        return 1.0 - (f_oi - self.u)
     
     def compute_rewards(self) -> torch.Tensor:
         """
@@ -123,7 +123,7 @@ class FrequencyAwareRewardCalculator(RewardCalculator):
         rewards_dict = {}
         for item in self.valid_set:
             f_item = frequencies.get(item, 0.0)
-            rewards_dict[item] = 1.0 - abs(f_item - self.u)
+            rewards_dict[item] = 1.0 - (f_item - self.u)
         
         entropy = -sum(
             f * np.log2(f) for f in frequencies.values() if f > 0

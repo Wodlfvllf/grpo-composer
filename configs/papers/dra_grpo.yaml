@@ -47,8 +47,8 @@ composer:
   clip_ratio: 0.2
   clip_mode: symmetric
   agg_mode: token_mean
-  regularizer: kl
-  reg_coef: 0.01
+  regularizer: none
+  reg_coef: 0.0
   reward_pipeline: ["diversity_adjusted"]
   # DRA should reweight the full scalar reward stack, not just binary correctness.
   diversity_reward_source: score

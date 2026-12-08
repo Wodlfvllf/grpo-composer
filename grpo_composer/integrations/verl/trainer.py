@@ -405,6 +405,8 @@ def _collect_adv_optional_kwargs(data: Any) -> dict[str, Any]:
         ("reference_rewards", "reference_rewards"),
         ("composer_old_log_probs", "old_log_probs"),
         ("old_log_probs", "old_log_probs"),
+        ("composer_correctness", "correctness"),
+        ("correctness", "correctness"),
         ("composer_strata", "strata"),
         ("strata", "strata"),
         ("stratum_ids", "strata"),
@@ -1413,21 +1415,28 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                                 "norm_adv_by_std_in_grpo", True
                             )  # GRPO adv normalization factor
 
-                            output = self.actor_rollout_wg.compute_log_prob(batch)
-                            hidden_states = output.batch.get("hidden_states", None)
-                            if hidden_states is not None:
-                                hidden_dp = DataProto.from_dict(
-                                    tensors={
-                                        "hidden_states": hidden_states,
-                                        "response_hidden_states": hidden_states,
-                                    }
-                                )
-                                batch = batch.union(hidden_dp)
-                            elif _reward_pipeline_requires_hidden_states(self.config.algorithm):
-                                raise ValueError(
-                                    "Hidden states were not returned by actor_rollout_wg.compute_log_prob, "
-                                    "but current reward pipeline requires them."
-                                )
+                            # Reuse hidden_states already surfaced during old_log_prob recomputation;
+                            # only run an extra forward pass when bypass_mode skipped compute_log_prob
+                            # AND the active reward pipeline requires actor hidden states.
+                            has_hidden = (
+                                "hidden_states" in batch.batch and batch.batch["hidden_states"] is not None
+                            )
+                            if not has_hidden and _reward_pipeline_requires_hidden_states(self.config):
+                                output = self.actor_rollout_wg.compute_log_prob(batch)
+                                hidden_states = output.batch.get("hidden_states", None)
+                                if hidden_states is not None:
+                                    hidden_dp = DataProto.from_dict(
+                                        tensors={
+                                            "hidden_states": hidden_states,
+                                            "response_hidden_states": hidden_states,
+                                        }
+                                    )
+                                    batch = batch.union(hidden_dp)
+                                else:
+                                    raise ValueError(
+                                        "Hidden states were not returned by actor_rollout_wg.compute_log_prob, "
+                                        "but current reward pipeline requires them."
+                                    )
 
 
                             for plugin in self.composer_flow_plugins:
@@ -1467,9 +1476,11 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
 
                         # implement critic warmup
                         if self.config.trainer.critic_warmup <= self.global_steps:
-                            # update actor
+                            # update actor (inject composer_config + rollout_n and validate batch contract)
                             with marked_timer("update_actor", timing_raw, color="red"):
                                 batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                                batch = self._inject_loss_context(batch)
+                                self._validate_actor_batch_contract(batch)
                                 actor_output = self.actor_rollout_wg.update_actor(batch)
                             actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                             metrics.update(actor_output_metrics)

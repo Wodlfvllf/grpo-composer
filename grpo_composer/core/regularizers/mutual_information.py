@@ -39,67 +39,59 @@ from .base import Regularizer
 
 class MutualInformationRegularizer(Regularizer):
     """
-    Info-GRPO Mutual Information Regularizer.
-    
-    Maximizes mutual information I(τ, z) = H(π) - H(π|z) to stabilize training.
-    Avoiding singularities of standard entropy at low probabilities.
+    Info-GRPO Mutual Information Regularizer (arXiv:2610.34949, Eqs. 2, 5, 7).
+
+    Maximizes relaxed mutual information J_Info = α * H(π_θ(T_ori | s_0)) - H(π_θ(T_aug | s_0, z))
+    using full-vocabulary categorical Shannon token entropies when provided.
     """
-    
+
     def __init__(
         self,
-        alpha: float = 1.0,  # Weight for unconditional entropy
-        detach_ori_entropy: bool = True,
+        alpha: float = 0.5,
+        detach_ori_entropy: bool = False,
     ):
         super().__init__()
         self.alpha = alpha
         self.detach_ori_entropy = detach_ori_entropy
-        
+
     def compute_regularization(
         self,
-        log_probs: torch.Tensor,        # (B, G, T)
-        ref_log_probs: torch.Tensor,    # (B, G, T)
-        mask: torch.Tensor,             # (B, G, T)
-        log_probs_aug: torch.Tensor = None, # (B, G, T) - From z-conditioned generation
-        mask_aug: torch.Tensor = None,      # (B, G, T) - Mask for augmented generation
-        **kwargs: Any
+        log_probs: torch.Tensor,            # (B, T) or (B, G, T)
+        ref_log_probs: torch.Tensor,        # (B, T) or (B, G, T)
+        mask: torch.Tensor,                 # (B, T) or (B, G, T)
+        log_probs_aug: torch.Tensor = None, # (B, T) or (B, G, T)
+        mask_aug: torch.Tensor = None,      # (B, T) or (B, G, T)
+        entropy: torch.Tensor = None,       # Optional full-vocab token Shannon entropy H(π_θ(·|s_t))
+        entropy_aug: torch.Tensor = None,   # Optional full-vocab token Shannon entropy H(π_θ(·|s_t, z))
+        **kwargs: Any,
     ) -> torch.Tensor:
-        """
-        Computes the MI regularization term.
-        
-        Args:
-            log_probs: Log-probs from standard generation (T_ori)
-            log_probs_aug: Log-probs from latent-conditioned generation (T_aug|z). Required.
-            mask_aug: Mask for augmented rollouts.
-            
-        Returns:
-            reg_loss: - ( alpha * H(T_ori) - H(T_aug|z) )
-            
-        Note:
-            H(T) ≈ - mean( Σ log_probs )
-            So maximizing H means minimizing -H.
-            
-            We want to MAXIMIZE (alpha * H_ori - H_aug).
-            Equivalent to MINIMIZING - (alpha * H_ori - H_aug) = -alpha * H_ori + H_aug.
-        """
-        if log_probs_aug is None:
-            raise ValueError("MutualInformationRegularizer requires 'log_probs_aug'.")
         if mask_aug is None:
             raise ValueError("MutualInformationRegularizer requires 'mask_aug'.")
-            
-        # ---- Unconditional entropy (control term, detached) ----
+
+        use_categorical_entropy = entropy is not None and entropy_aug is not None
+        if not use_categorical_entropy and log_probs_aug is None:
+            raise ValueError(
+                "MutualInformationRegularizer requires either ('entropy', 'entropy_aug') or 'log_probs_aug'."
+            )
+
         token_count = mask.sum(dim=-1) + 1e-8
-        H_ori = - (log_probs * mask).sum(dim=-1) / token_count
-        H_ori = H_ori.mean()
-        if self.detach_ori_entropy:
-            H_ori = H_ori.detach()
-
-        # ---- Conditional entropy (dominant term) ----
         token_count_aug = mask_aug.sum(dim=-1) + 1e-8
-        H_aug = - (log_probs_aug * mask_aug).sum(dim=-1) / token_count_aug
-        H_aug = H_aug.mean()
 
-        # ---- MI regularizer loss ----
-        reg_loss = - (self.alpha * H_ori - H_aug)
+        if use_categorical_entropy:
+            # Paper Eq. (2): exact categorical Shannon entropy per visited prefix state
+            H_ori = ((entropy * mask).sum(dim=-1) / token_count).mean()
+            if self.detach_ori_entropy:
+                H_ori = H_ori.detach()
+            H_aug = ((entropy_aug * mask_aug).sum(dim=-1) / token_count_aug).mean()
+        else:
+            # Fallback when logits/categorical entropies are unavailable:
+            # detach H_ori by default if caller requested detach_ori_entropy to prevent sampled-NLL inversion.
+            H_ori = (-(log_probs * mask).sum(dim=-1) / token_count).mean()
+            if self.detach_ori_entropy:
+                H_ori = H_ori.detach()
+            H_aug = (-(log_probs_aug * mask_aug).sum(dim=-1) / token_count_aug).mean()
+
+        reg_loss = -(self.alpha * H_ori - H_aug)
 
         if kwargs.get("return_metrics", False):
             metrics = {

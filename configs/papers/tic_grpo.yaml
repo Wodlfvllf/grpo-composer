@@ -14,14 +14,12 @@
 #   trajectories, so agg_mode is ignored for the policy-gradient term here.
 
 algorithm:
-  adv_estimator: length_corrected_grpo
+  adv_estimator: unbiased_grpo
+  norm_adv_by_std_in_grpo: false
 actor_rollout_ref:
   actor:
-    # Instantiate veRL's reference policy and carry ref_log_prob into composer
-    # KL. Set upstream KL coefficient to 0.0 so composer.reg_coef owns KL.
-    use_kl_loss: true
+    use_kl_loss: false
     kl_loss_coef: 0.0
-    kl_loss_type: kl
     policy_loss:
       loss_mode: composer
 composer:
@@ -29,5 +27,5 @@ composer:
   clip_mode: trajectory
   clip_ratio_high: 1.28
   agg_mode: trajectory_level
-  regularizer: kl
-  reg_coef: 0.01
+  regularizer: none
+  reg_coef: 0.0

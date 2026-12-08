@@ -59,11 +59,10 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
     """veRL ``ActorRolloutRefWorker`` that uses ``ComposerDataParallelPPOActor``.
 
     The class is intentionally thin: it lets the upstream ``init_model`` do all
-    of the heavy FSDP / rollout / checkpoint plumbing, then swaps the actor (and
-    optional reference) policy objects to the composer subclass. Both replacements
-    re-use the FSDP-wrapped modules and optimizer instances created by the
-    parent, so the checkpoint manager bound earlier in ``init_model`` continues
-    to reference the same parameters.
+    of the heavy FSDP / rollout / checkpoint plumbing, then swaps the actor
+    policy object to the composer subclass while keeping any standalone
+    reference policy on upstream ``DataParallelPPOActor`` (whose 2-tuple
+    ``compute_log_prob`` return matches upstream ``compute_ref_log_prob``).
     """
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -76,13 +75,6 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
                 config=actor_cfg,
                 actor_module=self.actor_module_fsdp,
                 actor_optimizer=self.actor_optimizer,
-            )
-
-        # Standalone reference policy (only created when not using LoRA-shared ref).
-        if self._is_ref and not self._is_lora and getattr(self, "ref_module_fsdp", None) is not None:
-            self.ref_policy = ComposerDataParallelPPOActor(
-                config=self.config.ref,
-                actor_module=self.ref_module_fsdp,
             )
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
