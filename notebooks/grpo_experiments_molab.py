@@ -185,7 +185,7 @@ def _(Path, mo, os):
     )
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(
     Path,
     git_branch_input,
@@ -197,8 +197,10 @@ def _(
     pkg_ver,
     repo_dir_input,
     setup_btn,
+    shlex,
     subprocess,
     sys,
+    time,
     wandb_key_input,
 ):
     if wandb_key_input.value.strip():
@@ -208,7 +210,74 @@ def _(
         os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token_input.value.strip()
 
     resolved_repo_root = Path(repo_dir_input.value).expanduser().resolve()
-    _setup_logs: list[str] = []
+    _step_results: list[dict] = []
+    _live_lines: list[str] = []
+
+    def _render_live_console(active_label: str | None = None):
+        _repo_ready = (resolved_repo_root / "scripts" / "train_grpo.py").exists()
+        _header = mo.md(
+            f"📂 **Active Repo Root:** `{resolved_repo_root}` "
+            f"({'✅ found' if _repo_ready else '⚠️ not found yet'}) "
+            f"&bull; `verl={pkg_ver('verl')}` &bull; `vllm={pkg_ver('vllm')}`"
+        )
+        _step_rows = []
+        for _s in _step_results:
+            _icon = "✅" if _s["rc"] == 0 else ("⏳" if _s["rc"] is None else f"❌ (exit {_s['rc']})")
+            _step_rows.append(f"- {_icon} **{_s['title']}** (`{_s['elapsed']:.1f}s`) — `{_s['cmd_str']}`")
+        _steps_block = mo.md("\n".join(_step_rows)) if _step_rows else mo.md("")
+        _tail = "".join(_live_lines[-120:])
+        _log_box = (
+            mo.md(f"**Live Command Output ({len(_live_lines)} lines):**\n```text\n{_tail}\n```")
+            if _live_lines
+            else mo.md("")
+        )
+        _items = [_header]
+        if active_label:
+            _items.append(mo.callout(mo.md(f"🔄 **Running:** `{active_label}`"), kind="info"))
+        if _step_rows:
+            _items.append(_steps_block)
+        if _live_lines:
+            _items.append(_log_box)
+        return mo.vstack(_items)
+
+    def _run_cmd_streaming(title: str, cmd: list[str]) -> int:
+        _cmd_str = " ".join(shlex.quote(c) for c in cmd)
+        _t0 = time.time()
+        _entry = {"title": title, "cmd_str": _cmd_str, "rc": None, "elapsed": 0.0, "output": []}
+        _step_results.append(_entry)
+        _banner_line = f"\n==================== {title} ====================\n$ {_cmd_str}\n"
+        _live_lines.append(_banner_line)
+        _entry["output"].append(_banner_line)
+        print(_banner_line, end="", flush=True)
+        mo.output.replace(_render_live_console(f"{title}: $ {_cmd_str}"))
+
+        _proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert _proc.stdout is not None
+        _last_ui = time.time()
+        for _line in _proc.stdout:
+            _live_lines.append(_line)
+            _entry["output"].append(_line)
+            _entry["elapsed"] = time.time() - _t0
+            print(_line, end="", flush=True)
+            if time.time() - _last_ui >= 0.25:
+                mo.output.replace(_render_live_console(f"{title} ({_entry['elapsed']:.1f}s)"))
+                _last_ui = time.time()
+
+        _rc = _proc.wait()
+        _entry["rc"] = _rc
+        _entry["elapsed"] = time.time() - _t0
+        _done_line = f"[exit code: {_rc} | elapsed: {_entry['elapsed']:.1f}s]\n"
+        _live_lines.append(_done_line)
+        _entry["output"].append(_done_line)
+        print(_done_line, end="", flush=True)
+        mo.output.replace(_render_live_console(None))
+        return _rc
 
     if setup_btn.value:
         if not (resolved_repo_root / "grpo_composer").is_dir():
@@ -216,72 +285,84 @@ def _(
             _clone_cmd = [
                 "git",
                 "clone",
+                "--progress",
                 "--branch",
                 git_branch_input.value.strip() or "main",
                 git_url_input.value.strip(),
                 str(resolved_repo_root),
             ]
-            _setup_logs.append(f"$ {' '.join(_clone_cmd)}")
-            _res = subprocess.run(_clone_cmd, capture_output=True, text=True, check=False)
-            _setup_logs.append(_res.stdout + _res.stderr)
+            _run_cmd_streaming("Git Clone Repository", _clone_cmd)
+        elif (resolved_repo_root / ".git").is_dir():
+            _run_cmd_streaming("Git Pull Latest Changes", ["git", "-C", str(resolved_repo_root), "pull", "--ff-only"])
 
         _mode = install_profile.value
         if _mode == "canonical":
             _pip_cmds = [
-                [sys.executable, "-m", "pip", "install", "-e", str(resolved_repo_root)],
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "verl==0.6.1",
-                    "vllm==0.8.5",
-                    "ray[default]>=2.40.0",
-                    "transformers>=4.51.0,<5.0.0",
-                    "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                    "torchdata",
-                    "wandb>=0.16.0",
-                ],
+                ("Install grpo-composer (editable)", [sys.executable, "-m", "pip", "install", "--progress-bar", "off", "-e", str(resolved_repo_root)]),
+                (
+                    "Install Canonical RL Stack",
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--progress-bar",
+                        "off",
+                        "verl==0.6.1",
+                        "vllm==0.8.5",
+                        "ray[default]>=2.40.0",
+                        "transformers>=4.51.0,<5.0.0",
+                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+                        "torchdata",
+                        "wandb>=0.16.0",
+                    ],
+                ),
             ]
         elif _mode == "molab_gpu":
             # Preserves molab's pre-installed Blackwell-compatible PyTorch/CUDA build!
             _pip_cmds = [
-                [sys.executable, "-m", "pip", "install", "--no-deps", "-e", str(resolved_repo_root)],
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "verl==0.6.1",
-                    "ray[default]>=2.40.0",
-                    "transformers>=4.51.0,<5.0.0",
-                    "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                    "torchdata",
-                    "vllm",
-                    "wandb>=0.16.0",
-                ],
+                ("Install grpo-composer (--no-deps editable)", [sys.executable, "-m", "pip", "install", "--progress-bar", "off", "--no-deps", "-e", str(resolved_repo_root)]),
+                (
+                    "Install Molab GPU Dependencies",
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--progress-bar",
+                        "off",
+                        "verl==0.6.1",
+                        "ray[default]>=2.40.0",
+                        "transformers>=4.51.0,<5.0.0",
+                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+                        "torchdata",
+                        "vllm",
+                        "wandb>=0.16.0",
+                    ],
+                ),
             ]
         else:
             _pip_cmds = []
 
-        for _cmd in _pip_cmds:
-            _setup_logs.append(f"$ {' '.join(_cmd)}")
-            _proc = subprocess.run(_cmd, capture_output=True, text=True, check=False)
-            _setup_logs.append((_proc.stdout or "")[-2000:] + (_proc.stderr or "")[-2000:])
+        for _step_title, _cmd in _pip_cmds:
+            _rc = _run_cmd_streaming(_step_title, _cmd)
+            if _rc != 0:
+                break
 
     if str(resolved_repo_root) not in sys.path and resolved_repo_root.exists():
         sys.path.insert(0, str(resolved_repo_root))
 
-    _repo_ok = (resolved_repo_root / "scripts" / "train_grpo.py").exists()
-    _status_md = (
-        f"📂 **Active Repo Root:** `{resolved_repo_root}` ({'✅ found' if _repo_ok else '⚠️ not found yet — run setup or fix path'}) "
-        f"&bull; `verl={pkg_ver('verl')}` &bull; `vllm={pkg_ver('vllm')}`"
-    )
-    _out_view = (
-        mo.vstack([mo.md(_status_md), mo.md(f"```text\n{chr(10).join(_setup_logs)}\n```")])
-        if _setup_logs
-        else mo.md(_status_md)
-    )
+    _final_blocks = [_render_live_console(None)]
+    if _step_results:
+        _accordions = {
+            f"{'✅' if _s['rc'] == 0 else '❌'} {_s['title']} (exit {_s['rc']}, {_s['elapsed']:.1f}s) — Full Uncut Log": mo.md(
+                f"```text\n{''.join(_s['output'])}\n```"
+            )
+            for _s in _step_results
+        }
+        _final_blocks.append(mo.accordion(_accordions))
+
+    _out_view = mo.vstack(_final_blocks)
     _out_view
     return (resolved_repo_root,)
 
@@ -1025,7 +1106,7 @@ def _(
     return execution_plans, launch_btn, plan_warnings, smoke_btn
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(
     Path,
     execution_plans,
@@ -1129,11 +1210,26 @@ def _(
             _env["GRPO_COMPOSER_STRICT_VALIDATION"] = "1"
 
         _log_file = _ckpt_dir / "stdout.log"
-        print(f"\n[{_idx}/{len(_active_plans)}] Launching {_plan['title']} -> {_ckpt_dir}")
-        print("$ " + " ".join(shlex.quote(c) for c in _cmd[:6]) + f" ... ({len(_overrides)} overrides)")
+        _cmd_preview = "$ " + " ".join(shlex.quote(c) for c in _cmd)
+        _run_lines: list[str] = [f"[{_idx}/{len(_active_plans)}] Launching {_plan['title']} -> {_ckpt_dir}\n{_cmd_preview}\n\n"]
+        print(_run_lines[0], end="", flush=True)
+
+        def _render_train_live(status_banner: str):
+            _tail_txt = "".join(_run_lines[-80:])
+            return mo.vstack(
+                [
+                    mo.callout(mo.md(status_banner), kind="info"),
+                    mo.md(f"**Live Training Output (`{_log_file}` — {len(_run_lines)} lines):**\n```text\n{_tail_txt}\n```"),
+                ]
+            )
+
+        mo.output.replace(_render_train_live(f"🚀 **[{_idx}/{len(_active_plans)}] Running `{_plan['title']}`** ..."))
 
         _t0 = time.time()
+        _last_ui = time.time()
         with _log_file.open("w", encoding="utf-8") as _lf:
+            _lf.write(_run_lines[0])
+            _lf.flush()
             _proc = subprocess.Popen(
                 _cmd,
                 cwd=str(resolved_repo_root),
@@ -1147,11 +1243,16 @@ def _(
             for _line in _proc.stdout:
                 _lf.write(_line)
                 _lf.flush()
-                if any(
-                    tok in _line
-                    for tok in ("Step ", "Initial validation", "Final validation", "ERROR", "Traceback", "Training Progress")
-                ):
-                    print(_line, end="")
+                _run_lines.append(_line)
+                print(_line, end="", flush=True)
+                if time.time() - _last_ui >= 0.35:
+                    _el = time.time() - _t0
+                    mo.output.replace(
+                        _render_train_live(
+                            f"🚀 **[{_idx}/{len(_active_plans)}] Running `{_plan['title']}`** (`{_el:.1f}s` elapsed)"
+                        )
+                    )
+                    _last_ui = time.time()
             _rc = _proc.wait()
 
         _elapsed = round(time.time() - _t0, 1)
@@ -1163,13 +1264,19 @@ def _(
                 "duration_sec": _elapsed,
                 "metrics_csv": str(_ckpt_dir / "metrics" / "training_metrics.csv"),
                 "stdout_log": str(_log_file),
+                "tail_log": "".join(_run_lines[-120:]),
             }
         )
 
+    _summary_accordions = {
+        f"{r['status']} {r['variant']} ({r['duration_sec']}s) — Last 120 Log Lines": mo.md(f"```text\n{r['tail_log']}\n```")
+        for r in run_summaries
+    }
     mo.vstack(
         [
             mo.md("### 🏁 Batch Execution Summary"),
-            mo.ui.table(run_summaries),
+            mo.ui.table([{k: v for k, v in r.items() if k != "tail_log"} for r in run_summaries]),
+            mo.accordion(_summary_accordions),
         ]
     )
     return (run_summaries,)
