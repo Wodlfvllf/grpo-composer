@@ -101,8 +101,16 @@ def _inject_composer_env_into_ray_runtime(config: Any) -> None:
         "WANDB_ENTITY",
         "WANDB_PROJECT",
         "WANDB_MODE",
+        "WANDB_DIR",
+        "WANDB_CACHE_DIR",
+        "WANDB_CONFIG_DIR",
         "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
+        "HF_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "TRITON_CACHE_DIR",
     ):
         env_value = os.environ.get(env_key)
         if env_value:

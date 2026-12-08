@@ -139,12 +139,12 @@ def _(Path, mo, os):
     )
     install_profile = mo.ui.dropdown(
         options={
-            "Skip install (packages already present)": "skip",
-            "Molab GPU Safe Install (keep preinstalled PyTorch/CUDA, install verl==0.6.1 + vllm + ray)": "molab_gpu",
-            "Strict Canonical Pins (verl==0.6.1, vllm==0.8.5, transformers<5.0, tensordict<=0.10.0)": "canonical",
+            "Exact Modal Replica (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.8.5)": "modal_py311",
+            "Modal Replica for Blackwell B200 (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.11.0)": "modal_py311_b200",
+            "Skip install (use existing /tmp/grpo-py311 or current kernel)": "skip",
         },
-        value="Skip install (packages already present)",
-        label="Dependency Install Mode",
+        value="Exact Modal Replica (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.8.5)",
+        label="Dependency Install Mode (replicates scripts/modal_app.py Python 3.11 image)",
         full_width=True,
     )
     wandb_key_input = mo.ui.text(
@@ -198,6 +198,7 @@ def _(
     repo_dir_input,
     setup_btn,
     shlex,
+    shutil,
     subprocess,
     sys,
     time,
@@ -209,16 +210,62 @@ def _(
         os.environ["HF_TOKEN"] = hf_token_input.value.strip()
         os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token_input.value.strip()
 
+    # Redirect caches to writable /tmp directories when container $HOME/.cache is read-only (as on Molab)
+    _home_cache = Path.home() / ".cache"
+    if not os.access(Path.home(), os.W_OK) or (_home_cache.exists() and not os.access(_home_cache, os.W_OK)):
+        for _k, _v in {
+            "PIP_CACHE_DIR": "/tmp/pip-cache",
+            "UV_CACHE_DIR": "/tmp/uv-cache",
+            "UV_PYTHON_INSTALL_DIR": "/tmp/uv-python",
+            "HF_HOME": "/tmp/hf-cache",
+            "XDG_CACHE_HOME": "/tmp/xdg-cache",
+            "XDG_CONFIG_HOME": "/tmp/xdg-config",
+            "WANDB_DIR": "/tmp/wandb",
+            "WANDB_CACHE_DIR": "/tmp/wandb-cache",
+            "WANDB_CONFIG_DIR": "/tmp/wandb-config",
+            "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor-cache",
+            "TRITON_CACHE_DIR": "/tmp/triton-cache",
+        }.items():
+            os.environ.setdefault(_k, _v)
+            Path(os.environ[_k]).mkdir(parents=True, exist_ok=True)
+
     resolved_repo_root = Path(repo_dir_input.value).expanduser().resolve()
+    _py311_venv = Path("/tmp/grpo-py311")
+    _py311_bin = _py311_venv / "bin" / "python"
     _step_results: list[dict] = []
     _live_lines: list[str] = []
 
+    def _active_train_python() -> str:
+        return str(_py311_bin) if _py311_bin.exists() else sys.executable
+
+    def _probe_stack_badge(py_exe: str) -> str:
+        try:
+            _p = subprocess.run(
+                [
+                    py_exe,
+                    "-c",
+                    (
+                        "import sys, importlib.metadata as m; "
+                        "v = lambda p: m.version(p) if p in {d.metadata['Name'].lower() for d in m.distributions()} else 'n/a'; "
+                        "print(f'py={sys.version.split()[0]} | verl={v(\"verl\")} | vllm={v(\"vllm\")} | torch={v(\"torch\")}')"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return _p.stdout.strip() or f"py={py_exe}"
+        except Exception:
+            return f"verl={pkg_ver('verl')} | vllm={pkg_ver('vllm')}"
+
     def _render_live_console(active_label: str | None = None):
         _repo_ready = (resolved_repo_root / "scripts" / "train_grpo.py").exists()
+        _cur_py = _active_train_python()
         _header = mo.md(
             f"📂 **Active Repo Root:** `{resolved_repo_root}` "
             f"({'✅ found' if _repo_ready else '⚠️ not found yet'}) "
-            f"&bull; `verl={pkg_ver('verl')}` &bull; `vllm={pkg_ver('vllm')}`"
+            f"&bull; **Training Python:** `{_cur_py}` (`{_probe_stack_badge(_cur_py)}`)"
         )
         _step_rows = []
         for _s in _step_results:
@@ -253,6 +300,7 @@ def _(
 
         _proc = subprocess.Popen(
             cmd,
+            env=os.environ.copy(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -296,51 +344,64 @@ def _(
             _run_cmd_streaming("Git Pull Latest Changes", ["git", "-C", str(resolved_repo_root), "pull", "--ff-only"])
 
         _mode = install_profile.value
-        if _mode == "canonical":
-            _pip_cmds = [
-                ("Install grpo-composer (editable)", [sys.executable, "-m", "pip", "install", "--progress-bar", "off", "-e", str(resolved_repo_root)]),
-                (
-                    "Install Canonical RL Stack",
-                    [
-                        sys.executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--progress-bar",
-                        "off",
-                        "verl==0.6.1",
-                        "vllm==0.8.5",
-                        "ray[default]>=2.40.0",
-                        "transformers>=4.51.0,<5.0.0",
-                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                        "torchdata",
-                        "wandb>=0.16.0",
-                    ],
-                ),
-            ]
-        elif _mode == "molab_gpu":
-            # Preserves molab's pre-installed Blackwell-compatible PyTorch/CUDA build!
-            _pip_cmds = [
-                ("Install grpo-composer (--no-deps editable)", [sys.executable, "-m", "pip", "install", "--progress-bar", "off", "--no-deps", "-e", str(resolved_repo_root)]),
-                (
-                    "Install Molab GPU Dependencies",
-                    [
-                        sys.executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--progress-bar",
-                        "off",
-                        "verl==0.6.1",
-                        "ray[default]>=2.40.0",
-                        "transformers>=4.51.0,<5.0.0",
-                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                        "torchdata",
-                        "vllm",
-                        "wandb>=0.16.0",
-                    ],
-                ),
-            ]
+        if _mode in ("modal_py311", "modal_py311_b200"):
+            # Replicate scripts/modal_app.py: Python 3.11 + pyproject.toml + CANONICAL_PIP_PACKAGES via uv!
+            _uv_bin = shutil.which("uv")
+            if not _uv_bin:
+                for _cand_uv in ("/usr/local/bin/uv", "/root/.local/bin/uv", "/home/marimo/.local/bin/uv"):
+                    if Path(_cand_uv).exists():
+                        _uv_bin = _cand_uv
+                        break
+            if not _uv_bin:
+                _run_cmd_streaming("Bootstrap uv Package Manager", [sys.executable, "-m", "pip", "install", "--no-cache-dir", "uv"])
+                _uv_cmd_prefix = [sys.executable, "-m", "uv"]
+            else:
+                _uv_cmd_prefix = [_uv_bin]
+
+            _vllm_pin = "vllm==0.8.5" if _mode == "modal_py311" else "vllm==0.11.0"
+            _pip_cmds: list[tuple[str, list[str]]] = []
+            if not _py311_bin.exists():
+                _pip_cmds.append(
+                    ("Create Python 3.11 Virtualenv (/tmp/grpo-py311 — matches modal_app.py)", [*_uv_cmd_prefix, "venv", "--python", "3.11", "--seed", str(_py311_venv)])
+                )
+            _pip_cmds.extend(
+                [
+                    (
+                        "Install grpo-composer from pyproject.toml (editable in Python 3.11)",
+                        [*_uv_cmd_prefix, "pip", "install", "--python", str(_py311_bin), "-e", str(resolved_repo_root)],
+                    ),
+                    (
+                        f"Install Modal Canonical RL Stack (verl==0.6.1, {_vllm_pin}, ray, transformers<5.0, tensordict)",
+                        [
+                            *_uv_cmd_prefix,
+                            "pip",
+                            "install",
+                            "--python",
+                            str(_py311_bin),
+                            "verl==0.6.1",
+                            "ray[default]>=2.40.0",
+                            _vllm_pin,
+                            "transformers>=4.51.0,<5.0.0",
+                            "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+                            "torchdata",
+                            "wandb>=0.16.0",
+                        ],
+                    ),
+                    (
+                        "Verify Python 3.11 Runtime Stack",
+                        [
+                            str(_py311_bin),
+                            "-c",
+                            (
+                                "import sys, torch, numpy, ray, vllm, verl, grpo_composer; "
+                                "print('Python:', sys.version.split()[0]); "
+                                "print('PyTorch:', torch.__version__, 'CUDA available:', torch.cuda.is_available()); "
+                                "print('NumPy:', numpy.__version__, '| veRL:', verl.__version__, '| vLLM:', vllm.__version__, '| Ray:', ray.__version__)"
+                            ),
+                        ],
+                    ),
+                ]
+            )
         else:
             _pip_cmds = []
 
@@ -352,6 +413,7 @@ def _(
     if str(resolved_repo_root) not in sys.path and resolved_repo_root.exists():
         sys.path.insert(0, str(resolved_repo_root))
 
+    train_python_exe = _active_train_python()
     _final_blocks = [_render_live_console(None)]
     if _step_results:
         _accordions = {
@@ -364,7 +426,7 @@ def _(
 
     _out_view = mo.vstack(_final_blocks)
     _out_view
-    return (resolved_repo_root,)
+    return resolved_repo_root, train_python_exe
 
 
 @app.cell
@@ -1110,6 +1172,7 @@ def _(
 def _(
     Path,
     execution_plans,
+    json,
     launch_btn,
     mo,
     os,
@@ -1119,6 +1182,7 @@ def _(
     subprocess,
     sys,
     time,
+    train_python_exe,
 ):
     mo.stop(
         not (launch_btn.value or smoke_btn.value),
@@ -1133,7 +1197,6 @@ def _(
         build_training_overrides,
         composer_yaml_to_overrides,
     )
-    from scripts.prepare_dataset import _prepare_dataset
 
     _is_smoke = bool(smoke_btn.value and not launch_btn.value)
     _active_plans = execution_plans[:1] if _is_smoke else execution_plans
@@ -1142,6 +1205,7 @@ def _(
     _ckpt_root = resolved_repo_root / "checkpoints"
     _ckpt_root.mkdir(parents=True, exist_ok=True)
 
+    _py_bin = Path(train_python_exe)
     run_summaries: list[dict] = []
 
     for _idx, _plan in enumerate(_active_plans, start=1):
@@ -1156,12 +1220,43 @@ def _(
             .get("reward_kwargs", {})
             .get("calibration", False)
         )
-        _train_pq, _val_pq = _prepare_dataset(
-            "",
-            "",
-            _plan["dataset_preset"],
-            amir_calibration=_amir_calib,
+
+        _env = build_launcher_env(resolved_repo_root)
+        if _py_bin.parent.name == "bin":
+            _env["VIRTUAL_ENV"] = str(_py_bin.parent.parent)
+            _env["PATH"] = f"{_py_bin.parent}:{_env.get('PATH', '')}"
+            _env.pop("PYTHONHOME", None)
+
+        # Prepare dataset inside the active Python 3.11 training env so HF cache & pyarrow match
+        mo.output.replace(
+            mo.callout(mo.md(f"📦 **[{_idx}/{len(_active_plans)}] Preparing dataset `{_plan['dataset_preset']}` via `{_py_bin}`...**"), kind="info")
         )
+        _prep_proc = subprocess.run(
+            [
+                str(_py_bin),
+                "-c",
+                (
+                    "import json, sys; from scripts.prepare_dataset import _prepare_dataset; "
+                    f"res = _prepare_dataset('', '', {_plan['dataset_preset']!r}, amir_calibration={_amir_calib!r}); "
+                    "print('__DATASET_PATHS__=' + json.dumps(list(res)))"
+                ),
+            ],
+            cwd=str(resolved_repo_root),
+            env=_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if _prep_proc.returncode != 0:
+            mo.stop(
+                True,
+                mo.callout(
+                    mo.md(f"❌ **Dataset preparation failed (exit {_prep_proc.returncode}):**\n```text\n{_prep_proc.stdout}\n{_prep_proc.stderr}\n```"),
+                    kind="danger",
+                ),
+            )
+        _ds_marker = [ln.split("__DATASET_PATHS__=", 1)[1] for ln in _prep_proc.stdout.splitlines() if "__DATASET_PATHS__=" in ln]
+        _train_pq, _val_pq = json.loads(_ds_marker[-1])
 
         _ckpt_dir = _ckpt_root / _run_tag
         _ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1202,8 +1297,7 @@ def _(
         if _overlay_file.exists():
             _overrides = composer_yaml_to_overrides(_overlay_file) + _overrides
 
-        _cmd = [sys.executable, str(resolved_repo_root / "scripts" / "train_grpo.py"), *_overrides]
-        _env = build_launcher_env(resolved_repo_root)
+        _cmd = [str(_py_bin), str(resolved_repo_root / "scripts" / "train_grpo.py"), *_overrides]
         if _plan["debug"]:
             _env["GRPO_COMPOSER_DEBUG"] = "1"
             _env["GRPO_COMPOSER_DAPO_DEBUG"] = "1"
