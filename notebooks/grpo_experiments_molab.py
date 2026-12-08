@@ -108,8 +108,8 @@ def _():
     )
 
 
-@app.cell
-def _(Path, mo, os):
+@app.cell(hide_code=True)
+def _(Path, hw_info, mo, os):
     # Auto-detect repo root if running inside a cloned checkout, else default to ./grpo-composer
     _candidates = [
         Path(__file__).resolve().parents[1] if "__file__" in globals() else Path.cwd(),
@@ -137,14 +137,21 @@ def _(Path, mo, os):
         value="main",
         label="Git Branch",
     )
+    # Blackwell GPUs (sm_100 / sm_120: B200, RTX PRO 6000 Blackwell, RTX 5090) require CUDA 12.8 (torch>=2.8 / vllm==0.11.0).
+    _is_blackwell = any(
+        (cap.startswith("sm_") and cap[3:].isdigit() and int(cap[3:]) >= 100)
+        for cap in hw_info.get("compute_caps", [])
+    ) or any("blackwell" in g.lower() or "b200" in g.lower() for g in hw_info.get("gpu_names", []))
+    _blackwell_label = "Modal + Blackwell GPU (Python 3.11 via uv — verl==0.6.1 + vllm==0.11.0 / CUDA 12.8)"
+    _ampere_label = "Exact Modal Replica for A100/H100/L4 (Python 3.11 via uv — verl==0.6.1 + vllm==0.8.5)"
     install_profile = mo.ui.dropdown(
         options={
-            "Exact Modal Replica (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.8.5)": "modal_py311",
-            "Modal Replica for Blackwell B200 (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.11.0)": "modal_py311_b200",
+            _blackwell_label: "modal_py311_b200",
+            _ampere_label: "modal_py311",
             "Skip install (use existing /tmp/grpo-py311 or current kernel)": "skip",
         },
-        value="Exact Modal Replica (Python 3.11 venv via uv — verl==0.6.1 + vllm==0.8.5)",
-        label="Dependency Install Mode (replicates scripts/modal_app.py Python 3.11 image)",
+        value=_blackwell_label if _is_blackwell else _ampere_label,
+        label="Dependency Install Mode (auto-selects CUDA 12.8 stack on Blackwell GPUs)",
         full_width=True,
     )
     wandb_key_input = mo.ui.text(
@@ -359,49 +366,50 @@ def _(
                 _uv_cmd_prefix = [_uv_bin]
 
             _vllm_pin = "vllm==0.8.5" if _mode == "modal_py311" else "vllm==0.11.0"
-            _pip_cmds: list[tuple[str, list[str]]] = []
-            if not _py311_bin.exists():
-                _pip_cmds.append(
-                    ("Create Python 3.11 Virtualenv (/tmp/grpo-py311 — matches modal_app.py)", [*_uv_cmd_prefix, "venv", "--python", "3.11", "--seed", str(_py311_venv)])
-                )
-            _pip_cmds.extend(
-                [
-                    (
-                        "Install grpo-composer from pyproject.toml (editable in Python 3.11)",
-                        [*_uv_cmd_prefix, "pip", "install", "--python", str(_py311_bin), "-e", str(resolved_repo_root)],
-                    ),
-                    (
-                        f"Install Modal Canonical RL Stack (verl==0.6.1, {_vllm_pin}, ray, transformers<5.0, tensordict)",
-                        [
-                            *_uv_cmd_prefix,
-                            "pip",
-                            "install",
-                            "--python",
-                            str(_py311_bin),
-                            "verl==0.6.1",
-                            "ray[default]>=2.40.0",
-                            _vllm_pin,
-                            "transformers>=4.51.0,<5.0.0",
-                            "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                            "torchdata",
-                            "wandb>=0.16.0",
-                        ],
-                    ),
-                    (
-                        "Verify Python 3.11 Runtime Stack",
-                        [
-                            str(_py311_bin),
-                            "-c",
-                            (
-                                "import sys, torch, numpy, ray, vllm, verl, grpo_composer; "
-                                "print('Python:', sys.version.split()[0]); "
-                                "print('PyTorch:', torch.__version__, 'CUDA available:', torch.cuda.is_available()); "
-                                "print('NumPy:', numpy.__version__, '| veRL:', verl.__version__, '| vLLM:', vllm.__version__, '| Ray:', ray.__version__)"
-                            ),
-                        ],
-                    ),
-                ]
-            )
+            _pip_cmds = [
+                (
+                    "Create Clean Python 3.11 Virtualenv (/tmp/grpo-py311)",
+                    [*_uv_cmd_prefix, "venv", "--python", "3.11", "--clear", "--seed", str(_py311_venv)],
+                ),
+                (
+                    f"Install grpo-composer + Modal RL Stack (verl==0.6.1, {_vllm_pin}, ray, transformers<5.0, tensordict)",
+                    [
+                        *_uv_cmd_prefix,
+                        "pip",
+                        "install",
+                        "--python",
+                        str(_py311_bin),
+                        "--index-strategy",
+                        "unsafe-best-match",
+                        "-e",
+                        str(resolved_repo_root),
+                        "verl==0.6.1",
+                        "ray[default]>=2.41.0",
+                        _vllm_pin,
+                        "transformers>=4.55.2,<5.0.0" if _mode == "modal_py311_b200" else "transformers>=4.51.0,<5.0.0",
+                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+                        "torchdata",
+                        "math-verify",
+                        "latex2sympy2_extended",
+                        "wandb>=0.16.0",
+                    ],
+                ),
+                (
+                    "Verify Python 3.11 Stack & GPU CUDA Kernel Execution",
+                    [
+                        str(_py311_bin),
+                        "-c",
+                        (
+                            "import sys, torch, numpy, ray, vllm, verl, grpo_composer; "
+                            "print('Python:', sys.version.split()[0]); "
+                            "print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| Archs:', torch.cuda.get_arch_list()); "
+                            "print('NumPy:', numpy.__version__, '| veRL:', verl.__version__, '| vLLM:', vllm.__version__, '| Ray:', ray.__version__); "
+                            "mm = (torch.ones((16, 16), device='cuda') @ torch.ones((16, 16), device='cuda')).sum().item() if torch.cuda.is_available() else None; "
+                            "print('GPU kernel smoke test (16x16 matmul sum=4096.0):', mm, 'on', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+                        ),
+                    ],
+                ),
+            ]
         else:
             _pip_cmds = []
 
