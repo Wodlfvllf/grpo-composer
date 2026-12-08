@@ -366,50 +366,72 @@ def _(
                 _uv_cmd_prefix = [_uv_bin]
 
             _vllm_pin = "vllm==0.8.5" if _mode == "modal_py311" else "vllm==0.11.0"
-            _pip_cmds = [
-                (
-                    "Create Clean Python 3.11 Virtualenv (/tmp/grpo-py311)",
-                    [*_uv_cmd_prefix, "venv", "--python", "3.11", "--clear", "--seed", str(_py311_venv)],
-                ),
-                (
-                    f"Install grpo-composer + Modal RL Stack (verl==0.6.1, {_vllm_pin}, ray, transformers<5.0, tensordict)",
-                    [
-                        *_uv_cmd_prefix,
-                        "pip",
-                        "install",
-                        "--python",
-                        str(_py311_bin),
-                        "--index-strategy",
-                        "unsafe-best-match",
-                        "-e",
-                        str(resolved_repo_root),
-                        "verl==0.6.1",
-                        "ray[default]>=2.41.0",
-                        _vllm_pin,
-                        "transformers>=4.55.2,<5.0.0" if _mode == "modal_py311_b200" else "transformers>=4.51.0,<5.0.0",
-                        "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
-                        "torchdata",
-                        "math-verify",
-                        "latex2sympy2_extended",
-                        "wandb>=0.16.0",
-                    ],
-                ),
-                (
-                    "Verify Python 3.11 Stack & GPU CUDA Kernel Execution",
-                    [
-                        str(_py311_bin),
-                        "-c",
-                        (
-                            "import sys, torch, numpy, ray, vllm, verl, grpo_composer; "
-                            "print('Python:', sys.version.split()[0]); "
-                            "print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| Archs:', torch.cuda.get_arch_list()); "
-                            "print('NumPy:', numpy.__version__, '| veRL:', verl.__version__, '| vLLM:', vllm.__version__, '| Ray:', ray.__version__); "
-                            "mm = (torch.ones((16, 16), device='cuda') @ torch.ones((16, 16), device='cuda')).sum().item() if torch.cuda.is_available() else None; "
-                            "print('GPU kernel smoke test (16x16 matmul sum=4096.0):', mm, 'on', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-                        ),
-                    ],
-                ),
-            ]
+            _pip_cmds: list[tuple[str, list[str]]] = []
+            _has_verl = (
+                _py311_bin.exists()
+                and subprocess.run(
+                    [str(_py311_bin), "-c", "import importlib.metadata as m; assert m.version('verl') == '0.6.1'"],
+                    capture_output=True,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if not _has_verl:
+                _pip_cmds.append(
+                    (
+                        "Create Clean Python 3.11 Virtualenv (/tmp/grpo-py311)",
+                        [*_uv_cmd_prefix, "venv", "--python", "3.11", "--clear", "--seed", str(_py311_venv)],
+                    )
+                )
+            _pip_cmds.extend(
+                [
+                    (
+                        f"Install grpo-composer + Modal RL Stack (verl==0.6.1, {_vllm_pin}, NumPy-1.x ABI-pinned deps)",
+                        [
+                            *_uv_cmd_prefix,
+                            "pip",
+                            "install",
+                            "--python",
+                            str(_py311_bin),
+                            "--index-strategy",
+                            "unsafe-best-match",
+                            "--exclude-newer",
+                            "2025-12-01T00:00:00Z",
+                            "-e",
+                            str(resolved_repo_root),
+                            "verl==0.6.1",
+                            "ray[default]>=2.41.0,<2.53.0",
+                            _vllm_pin,
+                            "transformers>=4.55.2,<5.0.0" if _mode == "modal_py311_b200" else "transformers>=4.51.0,<5.0.0",
+                            "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+                            "pyarrow>=19.0.0,<21.0.0",
+                            "pandas<2.3.0",
+                            "scipy<1.16.0",
+                            "datasets<4.0.0",
+                            "torchdata",
+                            "math-verify",
+                            "latex2sympy2_extended",
+                            "wandb>=0.16.0",
+                        ],
+                    ),
+                    (
+                        "Verify Python 3.11 Stack, Datasets/PyArrow ABI & GPU CUDA Kernel",
+                        [
+                            str(_py311_bin),
+                            "-c",
+                            (
+                                "import sys, torch, numpy, pyarrow, pandas, datasets, ray, vllm, verl, grpo_composer; "
+                                "print('Python:', sys.version.split()[0]); "
+                                "print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| Archs:', torch.cuda.get_arch_list()); "
+                                "print('NumPy:', numpy.__version__, '| PyArrow:', pyarrow.__version__, '| Pandas:', pandas.__version__, '| Datasets:', datasets.__version__); "
+                                "print('veRL:', verl.__version__, '| vLLM:', vllm.__version__, '| Ray:', ray.__version__); "
+                                "mm = (torch.ones((16, 16), device='cuda') @ torch.ones((16, 16), device='cuda')).sum().item() if torch.cuda.is_available() else None; "
+                                "print('GPU kernel smoke test (16x16 matmul sum=4096.0):', mm, 'on', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+                            ),
+                        ],
+                    ),
+                ]
+            )
         else:
             _pip_cmds = []
 
