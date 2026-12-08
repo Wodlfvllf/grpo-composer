@@ -407,7 +407,9 @@ def _(
                             "pyarrow>=19.0.0,<21.0.0",
                             "pandas<2.3.0",
                             "scipy<1.16.0",
-                            "datasets<4.0.0",
+                            "datasets>=3.6.0,<4.0.0",
+                            "fsspec>=2024.6.1,<=2025.9.0",
+                            "huggingface-hub>=0.34.0,<1.0.0",
                             "torchdata",
                             "math-verify",
                             "latex2sympy2_extended",
@@ -1208,6 +1210,7 @@ def _(
     os,
     resolved_repo_root,
     shlex,
+    shutil,
     smoke_btn,
     subprocess,
     sys,
@@ -1236,6 +1239,26 @@ def _(
     _ckpt_root.mkdir(parents=True, exist_ok=True)
 
     _py_bin = Path(train_python_exe)
+    # Auto-heal datasets<3.6 / fsspec '**' glob bug in-place if needed (~2s) so Step 1 doesn't need re-running
+    _ds_ok = subprocess.run(
+        [
+            str(_py_bin),
+            "-c",
+            "from packaging.version import Version; import datasets, fsspec; assert Version(datasets.__version__) >= Version('3.6.0') and Version(fsspec.__version__) <= Version('2025.10.0')",
+        ],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
+    if not _ds_ok:
+        mo.output.replace(mo.callout(mo.md("🔧 **Auto-fixing `datasets>=3.6.0` + `fsspec<=2025.9.0` in `/tmp/grpo-py311` (~2s)...**"), kind="info"))
+        _uv_exe = shutil.which("uv") or "/usr/local/bin/uv"
+        _fix_cmd = (
+            [_uv_exe, "pip", "install", "--python", str(_py_bin), "--index-strategy", "unsafe-best-match", "--exclude-newer", "2025-12-01T00:00:00Z", "datasets>=3.6.0,<4.0.0", "fsspec>=2024.6.1,<=2025.9.0", "huggingface-hub>=0.34.0,<1.0.0", "pyarrow>=19.0.0,<21.0.0"]
+            if Path(_uv_exe).exists()
+            else [str(_py_bin), "-m", "pip", "install", "--no-cache-dir", "datasets>=3.6.0,<4.0.0", "fsspec>=2024.6.1,<=2025.9.0", "huggingface-hub>=0.34.0,<1.0.0", "pyarrow>=19.0.0,<21.0.0"]
+        )
+        subprocess.run(_fix_cmd, check=False)
+
     run_summaries: list[dict] = []
 
     for _idx, _plan in enumerate(_active_plans, start=1):
