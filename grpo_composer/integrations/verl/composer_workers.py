@@ -147,5 +147,40 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
 
         return output
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):  # type: ignore[override]
+        """Support resuming FSDP actor directly from merged ``huggingface/`` safetensors."""
+        if local_path is None:
+            return super().load_checkpoint(
+                local_path=None, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+            )
+
+        super().load_checkpoint(
+            local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+        )
+
+        # When save_contents=['hf_model', 'extra'] / load_contents=['extra'], FSDPCheckpointManager
+        # restores RNG & lr_scheduler above while merged weights live in <local_path>/huggingface/.
+        if self._is_actor and not getattr(self.checkpoint_manager, "should_load_model", True):
+            from pathlib import Path
+
+            from .hf_checkpoint_sync import load_hf_safetensors_into_fsdp_model
+
+            hf_dir = Path(local_path) / "huggingface"
+            has_weights = hf_dir.is_dir() and (
+                any(hf_dir.glob("*.safetensors")) or any(hf_dir.glob("pytorch_model*.bin"))
+            )
+            if has_weights:
+                if self._is_offload_param:
+                    load_fsdp_model_to_gpu(self.actor_module_fsdp)
+                trust_rc = bool(getattr(self.config.model, "trust_remote_code", False))
+                load_hf_safetensors_into_fsdp_model(
+                    self.actor_module_fsdp,
+                    hf_dir,
+                    trust_remote_code=trust_rc,
+                )
+                if self._is_offload_param:
+                    offload_fsdp_model_to_cpu(self.actor_module_fsdp)
+
 
 __all__ = ["ComposerActorRolloutRefWorker"]

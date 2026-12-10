@@ -156,6 +156,28 @@ class ComposerTaskRunner(TaskRunner):
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 
+        # Auto-wire lightweight HF safetensors checkpointing + auto-resume when hf_auto_sync is enabled
+        from .hf_checkpoint_sync import resolve_hf_sync_settings
+
+        hf_sync = resolve_hf_sync_settings(config)
+        if hf_sync.enabled:
+            from omegaconf import open_dict
+
+            with open_dict(config):
+                ckpt_cfg = config.actor_rollout_ref.actor.checkpoint
+                ckpt_cfg.save_contents = ["hf_model", "extra"]
+                ckpt_cfg.load_contents = ["extra"]
+                if config.trainer.get("max_actor_ckpt_to_keep", None) is None:
+                    config.trainer.max_actor_ckpt_to_keep = 1
+                config.trainer.resume_mode = "disable" if hf_sync.force_retrain else "auto"
+                if int(config.trainer.get("save_freq", -1) or -1) <= 0:
+                    config.trainer.save_freq = 20
+            print(
+                f"[grpo_composer][hf-sync] Active target repo: https://huggingface.co/{hf_sync.repo_id} "
+                f"(save_contents=['hf_model','extra'], resume_mode={config.trainer.resume_mode!r}, "
+                f"save_freq={config.trainer.save_freq})"
+            )
+
         actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
         self.add_critic_worker(config)
         self.add_reward_model_worker(config)

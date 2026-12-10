@@ -942,10 +942,23 @@ def _(ALL_RECIPES, hw_info, mo):
         label="GPUs per Node",
     )
     vllm_mem_slider = mo.ui.slider(
-        start=0.30, stop=0.80, step=0.05, value=0.55, label="vLLM GPU Memory Utilization"
+        start=0.30, stop=0.80, step=0.05, value=0.40, label="vLLM GPU Memory Utilization"
     )
-    save_freq_input = mo.ui.number(value=25, start=-1, step=5, label="Checkpoint Save Freq (steps)")
-    test_freq_input = mo.ui.number(value=25, start=-1, step=5, label="Validation Eval Freq (steps)")
+    save_freq_input = mo.ui.number(value=20, start=-1, step=4, label="Checkpoint Save & HF Sync Freq (steps)")
+    test_freq_input = mo.ui.number(value=12, start=-1, step=4, label="Validation Eval Freq (steps)")
+    hf_sync_switch = mo.ui.switch(value=True, label="☁️ Auto-Sync & Auto-Resume on Hugging Face Hub")
+    hf_private_switch = mo.ui.switch(value=False, label="🔒 Private HF Repo")
+    hf_force_retrain_switch = mo.ui.switch(value=False, label="♻️ Force Fresh Start (Ignore Saved HF Checkpoint)")
+    hf_custom_repo_input = mo.ui.text(
+        value="",
+        placeholder="Leave blank for auto: <hf-user>/grpo-<variant>-<model>-<dataset>",
+        label="Custom HF Checkpoint Repo Override (optional)",
+        full_width=True,
+    )
+    fast_vllm_switch = mo.ui.switch(
+        value=True,
+        label="⚡ Fast vLLM (CUDA Graphs + Prefix Cache + Step-0 Eval + Tight GSM8K Prompt Pad)",
+    )
     debug_switch = mo.ui.switch(value=False, label="Verbose Composer + DAPO Debug Logs")
     extra_hydra_input = mo.ui.text(
         value="",
@@ -973,7 +986,9 @@ def _(ALL_RECIPES, hw_info, mo):
             mo.hstack([model_picker, custom_model_input, dataset_picker, rollout_n_slider, n_gpus_input], widths=[2, 2, 1, 1, 1]),
             mo.hstack([train_bsz_input, mini_bsz_input, micro_bsz_input, max_resp_len_input], widths="equal"),
             mo.hstack([epochs_input, max_steps_input, save_freq_input, test_freq_input, vllm_mem_slider], widths="equal"),
-            mo.hstack([extra_hydra_input, debug_switch], widths=[3, 1]),
+            mo.md("### ☁️ Automatic Hugging Face Checkpoint Sync, Resume & Speedups"),
+            mo.hstack([hf_sync_switch, hf_private_switch, hf_force_retrain_switch, fast_vllm_switch], widths="equal"),
+            mo.hstack([hf_custom_repo_input, extra_hydra_input, debug_switch], widths=[2, 2, 1]),
         ]
     )
     _designer_ui
@@ -983,6 +998,11 @@ def _(ALL_RECIPES, hw_info, mo):
         debug_switch,
         epochs_input,
         extra_hydra_input,
+        fast_vllm_switch,
+        hf_custom_repo_input,
+        hf_force_retrain_switch,
+        hf_private_switch,
+        hf_sync_switch,
         max_resp_len_input,
         max_steps_input,
         micro_bsz_input,
@@ -1006,15 +1026,21 @@ def _(ALL_RECIPES, hw_info, mo):
     )
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(
     ALL_RECIPES,
+    Path,
     copy,
     custom_model_input,
     dataset_picker,
     debug_switch,
     epochs_input,
     extra_hydra_input,
+    fast_vllm_switch,
+    hf_custom_repo_input,
+    hf_force_retrain_switch,
+    hf_private_switch,
+    hf_sync_switch,
     max_resp_len_input,
     max_steps_input,
     micro_bsz_input,
@@ -1136,9 +1162,28 @@ def _(
 
             _preset = _item.get("forced_preset") or _cfg.get("data", {}).get("preset") or dataset_picker.value
             _selected_model = custom_model_input.value.strip() or model_picker.value
+            _model_short = Path(_selected_model.rstrip("/")).name.lower().replace(" ", "-")
+
+            # Wire automatic Hugging Face Hub checkpoint sync & resume settings into composer:
+            if bool(hf_sync_switch.value):
+                _comp["hf_auto_sync"] = True
+                _comp["variant_slug"] = _slug
+                _comp["hf_private"] = bool(hf_private_switch.value)
+                _comp["hf_force_retrain"] = bool(hf_force_retrain_switch.value)
+                _comp["hf_delete_local_after_upload"] = True
+                if hf_custom_repo_input.value.strip():
+                    _comp["hf_checkpoint_repo"] = hf_custom_repo_input.value.strip()
+            else:
+                _comp["hf_auto_sync"] = False
+
+            _auto_hf_slug = (
+                hf_custom_repo_input.value.strip()
+                or f"<hf-user>/grpo-{_slug}-{_model_short}-{_preset}".lower()
+            )
             plans.append(
                 {
                     "slug": _slug,
+                    "model_short": _model_short,
                     "title": _item["title"],
                     "hypothesis": _item.get("hypothesis", ""),
                     "dataset_preset": _preset,
@@ -1151,6 +1196,9 @@ def _(
                     "vllm_mem": float(vllm_mem_slider.value),
                     "save_freq": int(save_freq_input.value),
                     "test_freq": int(test_freq_input.value),
+                    "hf_sync": bool(hf_sync_switch.value),
+                    "hf_repo_preview": _auto_hf_slug if bool(hf_sync_switch.value) else "disabled",
+                    "fast_vllm": bool(fast_vllm_switch.value),
                     "debug": bool(debug_switch.value),
                     "extra_overrides": extra_hydra_input.value.strip(),
                     "config": _cfg,
@@ -1175,6 +1223,12 @@ def _(
         if plan_warnings
         else "- ✅ All grouped-rollout, microbatch, and composer invariants validated cleanly."
     )
+    _hf_preview_md = (
+        f"- ☁️ **HF Auto-Sync & Resume Target:** `{execution_plans[0]['hf_repo_preview']}` "
+        f"(syncs every `{execution_plans[0]['save_freq']}` steps + final step; auto-resumes if interrupted!)"
+        if execution_plans and execution_plans[0]["hf_sync"]
+        else "- ☁️ **HF Auto-Sync:** disabled"
+    )
     _preview_yaml = execution_plans[0]["yaml_str"] if execution_plans else "# No variant selected"
     _preview_title = execution_plans[0]["title"] if execution_plans else "None"
     _preview_hyp = execution_plans[0]["hypothesis"] if execution_plans else ""
@@ -1182,7 +1236,7 @@ def _(
     _plan_view = mo.vstack(
         [
             mo.md(f"## 🔎 Step 3: Preflight Check & Launch ({len(execution_plans)} queued)"),
-            mo.md(_warn_md),
+            mo.md(_warn_md + "\n" + _hf_preview_md),
             mo.hstack([launch_btn, smoke_btn]),
             mo.accordion(
                 {
@@ -1263,8 +1317,13 @@ def _(
 
     for _idx, _plan in enumerate(_active_plans, start=1):
         _slug = _plan["slug"]
-        _run_tag = f"{_slug}_smoke" if _is_smoke else _slug
-        _cfg_file = _hybrids_dir / f"{_slug}.yaml"
+        _m_short = _plan.get("model_short", Path(_plan["model"].rstrip("/")).name.lower())
+        _run_tag = (
+            f"{_slug}_smoke"
+            if _is_smoke
+            else f"{_slug}__{_m_short}__{_plan['dataset_preset']}"
+        )
+        _cfg_file = _hybrids_dir / f"{_run_tag}.yaml"
         _cfg_file.write_text(_plan["yaml_str"], encoding="utf-8")
 
         _amir_calib = bool(
@@ -1333,9 +1392,22 @@ def _(
                 ),
             )
             _extra_parts.append(f"++actor_rollout_ref.actor.ppo_mini_batch_size={_smoke_mini}")
+            _extra_parts.append("++composer.hf_auto_sync=false")
             _extra_parts.append("++trainer.total_training_steps=2")
         elif _plan["max_steps"] > 0:
             _extra_parts.append(f"++trainer.total_training_steps={_plan['max_steps']}")
+        if _plan.get("fast_vllm", True):
+            _extra_parts.extend(
+                [
+                    "++actor_rollout_ref.rollout.enforce_eager=false",
+                    "++actor_rollout_ref.rollout.enable_prefix_caching=true",
+                    "++actor_rollout_ref.rollout.enable_chunked_prefill=true",
+                ]
+            )
+            if not _is_smoke:
+                _extra_parts.append("++trainer.val_before_train=true")
+            if _plan["dataset_preset"] in {"gsm8k", "amir_gsm8k"}:
+                _extra_parts.append("++data.max_prompt_length=256")
         if _plan["debug"]:
             _extra_parts.append("++algorithm.filter_groups.debug=true")
         if _plan["extra_overrides"]:

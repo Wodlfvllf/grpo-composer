@@ -116,16 +116,35 @@ def _to_metric_scalar(value: Any) -> float | None:
 class _StepMetricsCsvWriter:
     """Append step metrics in long CSV format: wall_time,step,metric,value."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, resume_up_to_step: int | None = None) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        preserved_rows: list[list[str]] = []
         if self.path.exists():
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            backup = self.path.with_name(f"{self.path.stem}_{ts}{self.path.suffix}")
-            self.path.rename(backup)
+            if resume_up_to_step is not None and resume_up_to_step >= 0:
+                try:
+                    with self.path.open("r", newline="", encoding="utf-8") as rfh:
+                        reader = csv.reader(rfh)
+                        header = next(reader, None)
+                        if header == ["wall_time", "step", "metric", "value"]:
+                            for row in reader:
+                                if len(row) == 4:
+                                    try:
+                                        if int(float(row[1])) <= int(resume_up_to_step):
+                                            preserved_rows.append(row)
+                                    except Exception:
+                                        pass
+                except Exception:
+                    preserved_rows = []
+            if not preserved_rows:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                backup = self.path.with_name(f"{self.path.stem}_{ts}{self.path.suffix}")
+                self.path.rename(backup)
         self._fh = self.path.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._fh)
         self._writer.writerow(["wall_time", "step", "metric", "value"])
+        if preserved_rows:
+            self._writer.writerows(preserved_rows)
         self._fh.flush()
         try:
             os.fsync(self._fh.fileno())
@@ -172,10 +191,12 @@ class _StepMetricsCsvWriter:
             pass
 
 
-def _build_tracking_with_csv_fallback(original_tracking_cls: Any, csv_path: str):
+def _build_tracking_with_csv_fallback(
+    original_tracking_cls: Any, csv_path: str, resume_up_to_step: int | None = None
+):
     class _TrackingWithCsvFallback:
         def __init__(self, *args, **kwargs):
-            self._csv = _StepMetricsCsvWriter(csv_path)
+            self._csv = _StepMetricsCsvWriter(csv_path, resume_up_to_step=resume_up_to_step)
             self._impl = None
             if original_tracking_cls is None:
                 print(
@@ -1062,7 +1083,31 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             # used below because we own fit().
             from omegaconf import OmegaConf
 
-            TrackingCls = _build_tracking_with_csv_fallback(_UpstreamTracking, csv_path)
+            from .hf_checkpoint_sync import (
+                prepare_hf_resume_before_fit,
+                resolve_hf_sync_settings,
+                upload_checkpoint_to_hf,
+            )
+
+            hf_sync_settings = resolve_hf_sync_settings(self.config, composer_cfg)
+            hf_resume_state = prepare_hf_resume_before_fit(
+                hf_sync_settings,
+                default_local_dir=default_local_dir,
+                csv_path=csv_path,
+                total_training_steps=self.total_training_steps,
+            )
+            if hf_resume_state.completed and not self.config.trainer.get("val_only", False):
+                print(
+                    f"[grpo_composer][hf-sync] Skipping training: {hf_resume_state.repo_id} "
+                    f"is already finished at step {hf_resume_state.global_steps}/{self.total_training_steps}."
+                )
+                return
+
+            TrackingCls = _build_tracking_with_csv_fallback(
+                _UpstreamTracking,
+                csv_path,
+                resume_up_to_step=hf_resume_state.global_steps if hf_resume_state.found else None,
+            )
             logger = TrackingCls(
                 project_name=self.config.trainer.project_name,
                 experiment_name=self.config.trainer.experiment_name,
@@ -1074,10 +1119,36 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
 
             # load checkpoint before doing anything
             self._load_checkpoint()
+            resumed_step = int(self.global_steps)
+            if (
+                hf_resume_state.staged_step_dir is not None
+                and hf_sync_settings.delete_local_after_upload
+                and hf_resume_state.staged_step_dir.is_dir()
+            ):
+                import shutil as _shutil
 
-            # perform validation before training
+                _shutil.rmtree(hf_resume_state.staged_step_dir, ignore_errors=True)
+                _latest_txt = Path(default_local_dir) / "latest_checkpointed_iteration.txt"
+                if _latest_txt.is_file():
+                    _latest_txt.unlink()
+
+            if (
+                resumed_step >= self.total_training_steps
+                and self.total_training_steps > 0
+                and not self.config.trainer.get("val_only", False)
+            ):
+                print(
+                    f"[grpo_composer] Checkpoint already at final step {resumed_step}/{self.total_training_steps}; nothing left to train."
+                )
+                return
+
+            # perform validation before training (only at step 0, or when val_only=True)
             # currently, we only support validation using the reward_function.
-            if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+            if (
+                self.val_reward_fn is not None
+                and self.config.trainer.get("val_before_train", True)
+                and (resumed_step == 0 or self.config.trainer.get("val_only", False))
+            ):
                 val_metrics = self._validate()
                 assert val_metrics, f"{val_metrics=}"
                 pprint(f"Initial validation metrics: {val_metrics}")
@@ -1092,7 +1163,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             # add tqdm
             progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 
-            # we start from step 1
+            # we start from step 1 (or resumed_step + 1)
             self.global_steps += 1
             last_val_metrics = None
             self.max_steps_duration = 0
@@ -1109,7 +1180,10 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             num_prompt_in_batch = 0
             num_gen_batches = 0
 
-            for epoch in range(self.config.trainer.total_epochs):
+            steps_per_epoch = max(1, len(self.train_dataloader))
+            start_epoch = 0 if resumed_step <= 0 else (resumed_step - 1) // steps_per_epoch
+
+            for epoch in range(start_epoch, self.config.trainer.total_epochs):
                 for batch_dict in self.train_dataloader:
                     metrics = {}
 
@@ -1514,6 +1588,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                     # 2. It's the last training step.
                     # 3. The current step number is a multiple of the save frequency.
                     # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
+                    saved_ckpt_folder: str | None = None
                     if self.config.trainer.save_freq > 0 and (
                         is_last_step or self.global_steps % self.config.trainer.save_freq == 0 or esi_close_to_expiration
                     ):
@@ -1521,6 +1596,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                             print("Force saving checkpoint: ESI instance expiration approaching.")
                         with marked_timer("save_checkpoint", timing_raw, color="green"):
                             self._save_checkpoint()
+                        saved_ckpt_folder = os.path.join(
+                            self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
+                        )
 
                     with marked_timer("stop_profile", timing_raw):
                         next_step_profile = (
@@ -1565,6 +1643,17 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
 
                     # TODO: make a canonical logger that supports various backend
                     logger.log(data=metrics, step=self.global_steps)
+
+                    if saved_ckpt_folder is not None and hf_sync_settings.enabled:
+                        upload_checkpoint_to_hf(
+                            hf_sync_settings,
+                            local_global_step_folder=saved_ckpt_folder,
+                            csv_path=csv_path,
+                            global_steps=self.global_steps,
+                            total_training_steps=self.total_training_steps,
+                            completed=is_last_step,
+                            latest_metrics=metrics,
+                        )
 
                     progress_bar.update(1)
                     self.global_steps += 1

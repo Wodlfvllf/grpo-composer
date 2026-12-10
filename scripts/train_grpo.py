@@ -111,6 +111,7 @@ def _inject_composer_env_into_ray_runtime(config: Any) -> None:
         "XDG_CONFIG_HOME",
         "TORCHINDUCTOR_CACHE_DIR",
         "TRITON_CACHE_DIR",
+        "GRPO_COMPOSER_HF_AUTO_SYNC",
     ):
         env_value = os.environ.get(env_key)
         if env_value:
