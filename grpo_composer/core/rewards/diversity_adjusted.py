@@ -61,13 +61,15 @@ class DiversityAdjustedRewardCalculator(RewardCalculator):
         # Step 1: normalize embeddings
         emb = F.normalize(self.embedding, p=2, dim=-1)  # (B, G, D)
 
-        # Step 2: similarity matrix
-        sim_matrix = torch.matmul(emb, emb.transpose(-1, -2))  # (B, G, G)
+        # Step 2: non-negative Graph-Cut cosine similarity kernel s(o_i, o_j) = max(0, cos(e_i, e_j))
+        # Clamping at 0 leaves positive sentence-encoder similarities identical while guaranteeing
+        # 1 + SMI >= 1 (no division-by-zero or sign flip when using centered actor_hidden embeddings).
+        sim_matrix = torch.clamp(torch.matmul(emb, emb.transpose(-1, -2)), min=0.0)  # (B, G, G)
 
         # Step 3: subtract diagonal (self-similarity = 1)
         diag = torch.diagonal(sim_matrix, dim1=-2, dim2=-1)  # (B, G)
 
-        smi_scores = sim_matrix.sum(dim=-1) - diag  # (B, G)
+        smi_scores = (sim_matrix.sum(dim=-1) - diag).clamp(min=0.0)  # (B, G)
 
         return smi_scores
 

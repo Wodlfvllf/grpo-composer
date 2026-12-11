@@ -72,17 +72,21 @@ def _inject_latent_seeds(batch: Any, tokenizer: Any, composer_cfg: dict[str, Any
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
     # Info-GRPO Algorithm 1: sample z^(i) ~ Uniform({1, ..., K_z}) independently per augmented rollout.
+    # Pre-encode all z in 1..K_z so max_add_len is deterministic across multiple DAPO generation batches
+    # (prevents DataProto.concat tensor-width mismatch when one gen batch samples z=10 and another z<=9).
+    encoded_seed_table: dict[int, list[int]] = {
+        z: tokenizer.encode(seed_template.format(z=z), add_special_tokens=False)
+        for z in range(1, num_latents + 1)
+    }
+    max_add_len = max((len(toks) for toks in encoded_seed_table.values()), default=0)
+
     aug_seed_tokens: dict[tuple[int, int], list[int]] = {}
     aug_latent_ids: dict[tuple[int, int], int] = {}
-    max_add_len = 0
     for b in range(B):
         for g in range(G, G_total):
             z = random.randint(1, num_latents)
             aug_latent_ids[(b, g)] = z
-            seed_str = seed_template.format(z=z)
-            encoded = tokenizer.encode(seed_str, add_special_tokens=False)
-            aug_seed_tokens[(b, g)] = encoded
-            max_add_len = max(max_add_len, len(encoded))
+            aug_seed_tokens[(b, g)] = encoded_seed_table[z]
 
     if max_add_len == 0:
         return batch

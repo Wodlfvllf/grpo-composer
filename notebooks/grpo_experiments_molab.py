@@ -463,7 +463,7 @@ def _(
 
 @app.cell
 def _(Path, resolved_repo_root, yaml):
-    def _dapo_filter_block(enabled: bool = True, max_batches: int = 8) -> dict:
+    def _dapo_filter_block(enabled: bool = True, max_batches: int = 16) -> dict:
         if not enabled:
             return {}
         return {
@@ -1217,6 +1217,17 @@ def _(
                     f"[{_slug}] >=7B model on 1 GPU: auto-enabled `strategy=fsdp2` + `offload_policy=true` (pinned-CPU FP32 AdamW + bf16 GPU layer streaming) and `micro_bsz={_eff_micro}` so vLLM + 7B training fit inside 96 GB."
                 )
 
+            # Auto-calibrate GDPO length limit if configured >= max_response_length (otherwise length channel is trivially all-1)
+            if "gdpo_length_limit" in _comp:
+                _resp_budget = int(max_resp_len_input.value)
+                _cur_lim = int(_comp["gdpo_length_limit"])
+                if _cur_lim >= _resp_budget:
+                    _calibrated_lim = max(256, int(0.65 * _resp_budget))
+                    _comp["gdpo_length_limit"] = _calibrated_lim
+                    warnings_list.append(
+                        f"[{_slug}] Auto-calibrated `gdpo_length_limit` from {_cur_lim} -> {_calibrated_lim} (< max_response_length={_resp_budget}) so GDPO's conditioned length reward stays informative."
+                    )
+
             # Wire automatic Hugging Face Hub checkpoint sync & resume settings into composer:
             if bool(hf_sync_switch.value):
                 _comp["hf_auto_sync"] = True
@@ -1440,7 +1451,7 @@ def _(
             f"++data.train_batch_size={16 if _is_smoke else _plan['train_bsz']}",
             f"++data.max_response_length={512 if _is_smoke else _plan['max_resp_len']}",
             f"++actor_rollout_ref.rollout.gpu_memory_utilization={_plan['vllm_mem']}",
-            f"++actor_rollout_ref.rollout.max_model_len={max(2048, (512 if _is_smoke else _plan['max_resp_len']) + 1024)}",
+            f"++actor_rollout_ref.rollout.max_model_len={max(2048, (512 if _is_smoke else _plan['max_resp_len']) + 1152)}",
             f"++trainer.save_freq={-1 if _is_smoke else _plan['save_freq']}",
             f"++trainer.test_freq={-1 if _is_smoke else _plan['test_freq']}",
         ]

@@ -55,21 +55,24 @@ class WeightedTrustRegionClippingMechanism(ClippingMechanism):
         clip_epsilon: float = 0.2,
         clip_epsilon_lower: float | None = None,
         clip_epsilon_upper: float | None = None,
+        tau_mode: str = "multiply",
     ):
         """
         Args:
             alpha: Scaling factor for weight computation
-            tau: Temperature for sigmoid scaling
+            tau: Scaling factor for sigmoid input (paper Table 5 uses p * tau; tau_mode="divide" selects p / tau)
             mu: Offset for centering sigmoid output
             weight_lower: Lower bound for token weights (L)
             weight_upper: Upper bound for token weights (U)
             clip_epsilon: Base epsilon for ratio clipping (fallback for symmetric clipping)
             clip_epsilon_lower: Lower trust-region epsilon (ε_l)
             clip_epsilon_upper: Upper trust-region epsilon (ε_h)
+            tau_mode: "multiply" (p * tau, active over [1.0, 1.4]) or "divide" (p / tau)
         """
         self.alpha = alpha
         self.tau = tau
         self.mu = mu
+        self.tau_mode = str(tau_mode).strip().lower()
         self.weight_lower = weight_lower
         self.weight_upper = weight_upper
         self.clip_epsilon_lower = (
@@ -83,7 +86,7 @@ class WeightedTrustRegionClippingMechanism(ClippingMechanism):
         """
         Compute per-token weights based on model confidence.
         
-        w_{i,t} = clip(α · (σ(π_θ(o_{i,t}) / τ) - μ), L, U)
+        w_{i,t} = clip(α · (σ(τ · sg[π_θ(o_{i,t})]) - μ), L, U)
         
         Args:
             token_probs: (B, G, T) token probabilities
@@ -94,8 +97,8 @@ class WeightedTrustRegionClippingMechanism(ClippingMechanism):
         if detach:
             token_probs = token_probs.detach()
 
-        # Scale probabilities by temperature
-        scaled_probs = token_probs / self.tau
+        # Scale probabilities by tau (multiply by default per paper Table 5 ablation)
+        scaled_probs = token_probs / self.tau if self.tau_mode in {"divide", "div"} else token_probs * self.tau
         
         # Apply sigmoid
         sigmoid_out = torch.sigmoid(scaled_probs)

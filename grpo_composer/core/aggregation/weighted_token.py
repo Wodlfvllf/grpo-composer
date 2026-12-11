@@ -38,6 +38,7 @@ class WeightedTokenAggregation(AggregationFunction):
         clip_lower: float = 1.0,
         clip_upper: float = 1.4,
         detach_log_probs: bool = True,
+        tau_mode: str = "multiply",
     ):
         super().__init__()
         self.alpha = alpha
@@ -46,6 +47,7 @@ class WeightedTokenAggregation(AggregationFunction):
         self.clip_lower = clip_lower
         self.clip_upper = clip_upper
         self.detach_log_probs = detach_log_probs
+        self.tau_mode = str(tau_mode).strip().lower()
 
     def aggregate(
         self,
@@ -79,9 +81,8 @@ class WeightedTokenAggregation(AggregationFunction):
             # exp(log_probs): (B, T) → (B, T)
             token_probs = torch.exp(log_probs)
 
-            # Scale by temperature
-            # token_probs / τ: (B, T) → (B, T)
-            scaled = token_probs / self.tau
+            # Scale by tau (multiply by default per TR-GRPO Table 5)
+            scaled = token_probs / self.tau if self.tau_mode in {"divide", "div"} else token_probs * self.tau
 
             # Compute weights: clip(α * (σ(scaled) - μ), L, U)
             # sigmoid(scaled): (B, T) → (B, T)

@@ -338,7 +338,9 @@ def _parse_reward_pipeline(config: Any) -> list[str]:
 
     if pipeline is None:
         nested = _cfg_get(config, "composer", None)
-        pipeline = _cfg_get(nested, "reward_pipeline", [])
+        pipeline = _cfg_get(nested, "composer_reward_pipeline", None)
+        if pipeline is None:
+            pipeline = _cfg_get(nested, "reward_pipeline", [])
 
     if isinstance(pipeline, str):
         pipeline = [item.strip() for item in pipeline.split(",") if item.strip()]

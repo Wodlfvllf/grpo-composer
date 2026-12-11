@@ -223,13 +223,18 @@ def _compute_tr_token_weights(
     alpha = float(_config_get(config, "tr_alpha", 2.0, composer_dict))
     tau = float(_config_get(config, "tr_tau", 9.0, composer_dict))
     mu = float(_config_get(config, "tr_mu", 0.25, composer_dict))
+    # TR-GRPO (arXiv:2511.00066v2) Eq. (11) printed p / tau while Tables 4 & 5
+    # (Equal=0.39 == tau=0.5: 0.39, tau=9.0: 0.63, tau=20: 0.55 with L=1.0, U=1.4)
+    # require scaling `p * tau` so weights span [1.0, 1.4] instead of collapsing to 1.0.
+    tau_mode = str(_config_get(config, "tr_tau_mode", "multiply", composer_dict)).strip().lower()
     if tau <= 0:
         raise ValueError(f"tr_tau must be > 0, got {tau}")
     lower, upper = _resolve_tr_weight_bounds(config, composer_dict=composer_dict)
 
     # Stop-gradient: TR-GRPO weights should not be optimized through log-probs.
     token_probs = torch.exp(log_prob.detach())
-    raw = alpha * (torch.sigmoid(token_probs / tau) - mu)
+    scaled = token_probs / tau if tau_mode in {"divide", "div"} else token_probs * tau
+    raw = alpha * (torch.sigmoid(scaled) - mu)
     return torch.clamp(raw, min=lower, max=upper)
 
 

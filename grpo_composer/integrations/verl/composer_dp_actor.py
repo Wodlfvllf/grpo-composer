@@ -1261,7 +1261,11 @@ else:
                         logits = output.logits
                         logits.div_(temperature)
                         logits = logits[:, -response_length - 1 : -1, :]
-                        log_probs = logprobs_from_logits(logits, micro_batch["responses"])
+                        log_probs = logprobs_from_logits(
+                            logits,
+                            micro_batch["responses"],
+                            inplace_backward=not calculate_entropy,
+                        )
 
                         if calculate_entropy:
                             entropy = verl_F.entropy_from_logits(logits)

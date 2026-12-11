@@ -33,13 +33,14 @@ actor_rollout_ref:
 composer:
   clip_ratio: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_high: 0.2
+  clip_ratio_high: 0.24
   clip_mode: weighted_trust
   agg_mode: global_token
   regularizer: weighted_kl
-  reg_coef: 0.01
+  reg_coef: 0.001
   tr_alpha: 2.0
   tr_tau: 9.0
+  tr_tau_mode: multiply
   tr_mu: 0.25
   tr_l: 1.0
   tr_u: 1.4

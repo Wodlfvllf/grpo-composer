@@ -124,7 +124,8 @@ def compute_composer_loss(
         response_mask,
         config,
         tr_token_weights=tr_token_weights,
-        **kwargs,
+        composer_config=composer_dict,
+        **{k: v for k, v in kwargs.items() if k != "composer_config"},
     )
 
     if clip_mode == "weighted_trust":

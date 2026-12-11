@@ -35,7 +35,8 @@ def agg_token_mean(loss_mat, mask, config, **kwargs):
 
 
 def agg_token_sum(loss_mat, mask, config, **kwargs):
-    return TokenSumAggregation().aggregate(loss_mat, mask)
+    max_tokens = _config_get(config, "token_sum_max_tokens", None)
+    return TokenSumAggregation(max_tokens=max_tokens).aggregate(loss_mat, mask)
 
 
 def agg_global_token(loss_mat, mask, config, **kwargs):

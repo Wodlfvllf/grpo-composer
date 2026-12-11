@@ -79,7 +79,8 @@ def _aggregate_token_kl(
 
     if mode in {"token_sum", "seq_mean_token_sum", "verl_seq_mean_token_sum"}:
         token_counts = mask_f.sum(dim=-1)
-        seq_kl = (kl_tokens * mask_f).sum(dim=-1)
+        const_denom = float(max(1, mask_f.shape[-1]))
+        seq_kl = (kl_tokens * mask_f).sum(dim=-1) / const_denom
         valid_seqs = (token_counts > 0).to(dtype=kl_tokens.dtype)
         return (seq_kl * valid_seqs).sum() / valid_seqs.sum().clamp(min=1.0)
 

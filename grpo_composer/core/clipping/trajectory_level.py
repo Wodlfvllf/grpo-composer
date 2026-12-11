@@ -84,10 +84,8 @@ class TrajectoryLevelClippingMechanism(ClippingMechanism):
             # log_ratio.sum(dim=-1): (B, G, T) → (B, G)
             trajectory_log_ratio = log_ratio.sum(dim=-1)
         
-        # 3. Convert back to ratio space
-        # exp(trajectory_log_ratio): (B, G) → (B, G)
-        # This is: exp(Σ_t log(π/π_old)) = Π_t (π/π_old) = trajectory ratio
-        trajectory_ratio = torch.exp(trajectory_log_ratio)
+        # 3. Convert back to ratio space (clamp log-ratio to avoid fp16/bf16 exp overflow)
+        trajectory_ratio = torch.exp(torch.clamp(trajectory_log_ratio, min=-20.0, max=20.0))
         
         return trajectory_ratio
     

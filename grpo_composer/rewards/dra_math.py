@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import re
 from typing import Any
@@ -128,7 +129,7 @@ def _cosine_scaled_reward(
 def _coerce_components(value: Any) -> dict[str, float]:
     if value is None:
         return {"format": 1.0, "cosine": 2.0}
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {str(k): float(v) for k, v in value.items()}
     if isinstance(value, str):
         components: dict[str, float] = {}

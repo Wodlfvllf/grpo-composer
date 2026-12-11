@@ -38,8 +38,27 @@ def clip_asymmetric(ratio, old_log_prob, log_prob, response_mask, config, **kwar
 
 
 def clip_trajectory(ratio, old_log_prob, log_prob, response_mask, config, **kwargs):
-    clip_ratio = _config_get(config, "clip_ratio", 0.2)
-    clip_upper = _config_get(config, "clip_ratio_high", 1 + clip_ratio)
+    composer_dict = kwargs.get("composer_config")
+    clip_ratio = float(_config_get(config, "clip_ratio", 0.2, composer_dict))
+    # Avoid falling through to veRL's ActorConfig.clip_ratio_high (which defaults to 0.2,
+    # an epsilon offset rather than a trajectory ratio cap 1 + eps).
+    explicit_upper = None
+    if isinstance(composer_dict, dict):
+        explicit_upper = composer_dict.get("trajectory_clip_upper")
+        if explicit_upper is None:
+            explicit_upper = composer_dict.get("clip_ratio_high")
+    if explicit_upper is None:
+        from .loss_context import get_composer_config
+
+        global_comp = get_composer_config()
+        explicit_upper = global_comp.get("trajectory_clip_upper")
+        if explicit_upper is None:
+            explicit_upper = global_comp.get("clip_ratio_high")
+    if explicit_upper is None:
+        clip_upper = 1.0 + clip_ratio
+    else:
+        val = float(explicit_upper)
+        clip_upper = (1.0 + val) if val < 1.0 else val
     clipper = TrajectoryLevelClippingMechanism(clip_upper=clip_upper)
     clipped = clipper.clip(log_probs=log_prob, ref_log_probs=old_log_prob, attention_mask=response_mask)
     if clipped.ndim == 1:
