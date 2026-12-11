@@ -1164,6 +1164,24 @@ def _(
             _selected_model = custom_model_input.value.strip() or model_picker.value
             _model_short = Path(_selected_model.rstrip("/")).name.lower().replace(" ", "-")
 
+            # Auto-enable FSDP2 pinned-CPU layer streaming on 1 GPU for >=7B models (7.6B FP32 weights+grads+AdamW = 113.6 GiB > 95 GiB)
+            _is_large_single_gpu = int(n_gpus_input.value) == 1 and any(
+                tag in _model_short for tag in ("7b", "8b", "9b", "13b", "14b", "32b")
+            )
+            if _is_large_single_gpu:
+                _actor["strategy"] = "fsdp2"
+                _actor.setdefault("fsdp_config", {})["offload_policy"] = True
+                _ref_block = _cfg["actor_rollout_ref"].setdefault("ref", {})
+                _ref_block["strategy"] = "fsdp2"
+                _ref_block["log_prob_micro_batch_size_per_gpu"] = min(4, _eff_micro)
+                _cfg["actor_rollout_ref"]["rollout"]["log_prob_micro_batch_size_per_gpu"] = min(4, _eff_micro)
+                if not _needs_grouped and _eff_micro > 4:
+                    _eff_micro = 4
+                    _actor["ppo_micro_batch_size_per_gpu"] = 4
+                warnings_list.append(
+                    f"[{_slug}] >=7B model on 1 GPU: auto-enabled `strategy=fsdp2` + `offload_policy=true` (pinned-CPU FP32 AdamW + bf16 GPU layer streaming) and `micro_bsz={_eff_micro}` so vLLM + 7B training fit inside 96 GB."
+                )
+
             # Wire automatic Hugging Face Hub checkpoint sync & resume settings into composer:
             if bool(hf_sync_switch.value):
                 _comp["hf_auto_sync"] = True

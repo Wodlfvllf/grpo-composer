@@ -616,7 +616,12 @@ def load_hf_safetensors_into_fsdp_model(
         ):
             actor_module_fsdp.load_state_dict(full_state, strict=True)
     elif ver == 2:
-        fsdp2_load_full_state_dict(actor_module_fsdp, full_state)
+        was_cpu_offloaded = any(p.device.type == "cpu" for p in actor_module_fsdp.parameters())
+        fsdp2_load_full_state_dict(
+            actor_module_fsdp,
+            full_state,
+            cpu_offload=True if was_cpu_offloaded else None,
+        )
     else:
         actor_module_fsdp.load_state_dict(full_state, strict=True)
 

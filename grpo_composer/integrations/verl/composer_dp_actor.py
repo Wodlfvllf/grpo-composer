@@ -352,7 +352,11 @@ else:
 
                     if lambda_learnable and isinstance(getattr(module, "lambda_", None), torch.nn.Parameter):
                         try:
-                            actor_device = next(self.actor_module.parameters()).device
+                            actor_device = (
+                                torch.device(f"cuda:{torch.cuda.current_device()}")
+                                if torch.cuda.is_available()
+                                else next(self.actor_module.parameters()).device
+                            )
                         except Exception:
                             actor_device = module.lambda_.device
 
@@ -399,7 +403,11 @@ else:
 
                     if learnable and getattr(module, "weight_params", None) is not None:
                         try:
-                            actor_device = next(self.actor_module.parameters()).device
+                            actor_device = (
+                                torch.device(f"cuda:{torch.cuda.current_device()}")
+                                if torch.cuda.is_available()
+                                else next(self.actor_module.parameters()).device
+                            )
                         except Exception:
                             actor_device = module.weight_params.device
 
