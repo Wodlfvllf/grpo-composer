@@ -447,3 +447,64 @@ def test_dapo_math_17k_native_verl_schema_extraction_and_math_dapo_scoring() -> 
     bad_score = default_compute_score("math_dapo", "Therefore the result is:\nAnswer: 99", gt)
     assert ok_score["score"] == 1.0 and ok_score["acc"] is True
     assert bad_score["score"] == -1.0 and bad_score["acc"] is False
+
+
+def test_dapo_math_17k_dedup_prevents_leakage_and_invalidates_stale_cache(tmp_path, monkeypatch) -> None:
+    import pyarrow.parquet as pq
+    from datasets import Dataset
+    import scripts.prepare_dataset as prep
+
+    # Simulate upstream BytedTsinghua-SIA/DAPO-Math-17k: 40 unique problems repeated 10x = 400 rows
+    unique_rows = [
+        {
+            "data_source": "math_dapo",
+            "prompt": [{"role": "user", "content": f"Solve problem #{i}: x + {i} = {2*i}. Answer: $Answer"}],
+            "ability": "MATH",
+            "reward_model": {"ground_truth": str(i), "style": "rule-lighteval/MATH_v2"},
+            "extra_info": {"index": f"id-{i}"},
+        }
+        for i in range(40)
+    ]
+    duplicated = unique_rows * 10
+    raw_ds = Dataset.from_list(duplicated)
+    assert len(raw_ds) == 400
+
+    # 1. Deduplication collapses 400 -> 40 unique problems cleanly
+    deduped = prep._deduplicate_dapo_dataset(raw_ds)
+    assert len(deduped) == 40
+
+    # 2. Fallback path for plain-string prompts also deduplicates cleanly
+    str_ds = Dataset.from_list([{"prompt": f"Problem {i % 5}", "answer": str(i % 5)} for i in range(25)])
+    assert len(prep._deduplicate_dapo_dataset(str_ds)) == 5
+
+    # 3. Stale un-deduplicated or corrupted cache is rejected and auto-regenerated
+    out_dir = tmp_path / "dapo_math_17k"
+    out_dir.mkdir(parents=True)
+    stale_train = out_dir / "train_dapo_math.parquet"
+    stale_val = out_dir / "test_dapo_math.parquet"
+
+    # Write a stale cache with empty ground_truth (pre-479e719 corruption)
+    corrupt_ds = Dataset.from_list(
+        [{"prompt": [{"role": "user", "content": "[{'content': 'bad'}]"}], "reward_model": {"ground_truth": ""}}] * 5
+    )
+    corrupt_ds.to_parquet(str(stale_train))
+    corrupt_ds.to_parquet(str(stale_val))
+    assert not prep._dapo_cache_is_valid(stale_train, stale_val)
+
+    # Monkeypatch load_dataset and verify _prepare_dapo_math_17k_dataset regenerates cleanly with zero leakage
+    monkeypatch.setattr(prep, "load_dataset", lambda *args, **kwargs: raw_ds)
+    train_p, val_p = prep._prepare_dapo_math_17k_dataset(out_dir)
+    assert prep._dapo_cache_is_valid(Path(train_p), Path(val_p))
+
+    # Oversized cache (> max_train_rows) must also fail validation
+    assert not prep._dapo_cache_is_valid(Path(train_p), Path(val_p), max_train_rows=10)
+
+    train_rows = pq.read_table(train_p).to_pylist()
+    val_rows = pq.read_table(val_p).to_pylist()
+    assert len(train_rows) + len(val_rows) == 40
+    train_prompts = {r["prompt"][0]["content"] for r in train_rows}
+    val_prompts = {r["prompt"][0]["content"] for r in val_rows}
+    assert len(train_prompts) == len(train_rows)
+    assert len(val_prompts) == len(val_rows)
+    assert train_prompts.isdisjoint(val_prompts)
+
