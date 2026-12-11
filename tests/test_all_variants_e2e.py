@@ -412,3 +412,38 @@ def test_custom_reward_scorers_gdpo_amir_posterior_smoke() -> None:
     assert p["composer_outcome_rewards"] == 1.0
     assert p["composer_format_rewards"] == 1.0
     assert p["composer_thinking_rewards"] > 0.0
+
+
+def test_dapo_math_17k_native_verl_schema_extraction_and_math_dapo_scoring() -> None:
+    from scripts.prepare_dataset import _extract_dapo_prompt_and_answer
+    from verl.utils.reward_score import default_compute_score
+
+    # Exact Row-0 structure streamed from BytedTsinghua-SIA/DAPO-Math-17k
+    native_row = {
+        "data_source": "math_dapo",
+        "prompt": [
+            {
+                "role": "user",
+                "content": (
+                    "Solve the following math problem step by step. The last line of your "
+                    "response should be of the form Answer: $Answer (without quotes) where "
+                    "$Answer is the answer to the problem.\n\nIn triangle ABC..."
+                ),
+            }
+        ],
+        "ability": "MATH",
+        "reward_model": {"ground_truth": "34", "style": "rule-lighteval/MATH_v2"},
+        "extra_info": {"index": "9a9b6eb4"},
+    }
+    msgs, plain_text, gt = _extract_dapo_prompt_and_answer(native_row)
+    assert msgs is not None and len(msgs) == 1 and msgs[0]["role"] == "user"
+    assert not msgs[0]["content"].startswith("[{")
+    assert "Answer: $Answer" in msgs[0]["content"]
+    assert "In triangle ABC" in plain_text
+    assert gt == "34"
+
+    # Verify veRL's math_dapo default_compute_score actually scores Answer: 34 as +1.0 and wrong as -1.0
+    ok_score = default_compute_score("math_dapo", "Therefore the result is:\nAnswer: 34", gt)
+    bad_score = default_compute_score("math_dapo", "Therefore the result is:\nAnswer: 99", gt)
+    assert ok_score["score"] == 1.0 and ok_score["acc"] is True
+    assert bad_score["score"] == -1.0 and bad_score["acc"] is False

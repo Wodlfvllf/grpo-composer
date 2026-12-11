@@ -179,11 +179,52 @@ def _prepare_light_eval_maths_dataset(output_dir : Path) -> tuple[str, str]:
 # Additional math datasets — single rule-based reward, GSM8K-shaped.
 # ──────────────────────────────────────────────────────────────────
 
+def _extract_dapo_prompt_and_answer(example: dict) -> tuple[list[dict] | None, str, str]:
+    """Extract (native_messages_or_None, plain_user_text, ground_truth) from DAPO-Math-17k rows.
+
+    BytedTsinghua-SIA/DAPO-Math-17k already ships in native veRL schema:
+      - prompt: [{"role": "user", "content": "... Answer: $Answer ..."}]
+      - reward_model: {"ground_truth": "34", "style": "rule-lighteval/MATH_v2"}
+    """
+    raw_prompt = example.get("prompt")
+    native_messages: list[dict] | None = None
+    if isinstance(raw_prompt, list) and raw_prompt and isinstance(raw_prompt[0], dict):
+        native_messages = [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in raw_prompt
+        ]
+        user_chunks = [m["content"] for m in native_messages if m.get("role") == "user"]
+        plain_text = user_chunks[-1] if user_chunks else native_messages[-1]["content"]
+    else:
+        plain_text = str(raw_prompt or example.get("problem") or example.get("question") or "")
+
+    answer: object = ""
+    reward_model = example.get("reward_model")
+    if isinstance(reward_model, dict) and reward_model.get("ground_truth") not in (None, ""):
+        answer = reward_model["ground_truth"]
+    if answer in (None, ""):
+        answer = (
+            example.get("answer")
+            or example.get("ground_truth")
+            or example.get("solution")
+            or ""
+        )
+    answer_str = str(answer).strip()
+    if "\\boxed{" in answer_str:
+        try:
+            answer_str = _extract_boxed_answer(answer_str)
+        except ValueError:
+            pass
+    return native_messages, plain_text, answer_str
+
+
 def _prepare_dapo_math_17k_dataset(output_dir: Path) -> tuple[str, str]:
     """DAPO paper's curated competition-math set (~17K problems).
 
     HF: BytedTsinghua-SIA/DAPO-Math-17k. Only a train split; we carve out a
-    held-out val split deterministically.
+    held-out val split deterministically. Preserves the dataset's native
+    `Answer: $Answer` prompt format so veRL's `math_dapo.compute_score`
+    (Minerva regex matcher) extracts predictions cleanly.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     train_path = output_dir / "train_dapo_math.parquet"
@@ -192,34 +233,35 @@ def _prepare_dapo_math_17k_dataset(output_dir: Path) -> tuple[str, str]:
         return str(train_path), str(val_path)
 
     ds = load_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train")
-    instruction = "Put your final answer in \\boxed{}."
+    fallback_instruction = (
+        "Solve the following math problem step by step. The last line of your "
+        "response should be of the form Answer: $Answer (without quotes) where "
+        "$Answer is the answer to the problem."
+    )
 
     def make_map_fn(split: str):
         def process_fn(example, idx):
-            prompt_text = example.get("prompt") or example.get("problem") or example.get("question")
-            answer = (
-                example.get("answer")
-                or example.get("ground_truth")
-                or example.get("solution")
-                or ""
-            )
-            if isinstance(answer, str) and "\\boxed{" in answer:
-                try:
-                    answer = _extract_boxed_answer(answer)
-                except ValueError:
-                    pass
+            native_messages, plain_text, answer = _extract_dapo_prompt_and_answer(example)
+            if not answer:
+                raise ValueError(
+                    f"Empty ground_truth extracted for DAPO-Math-17k row idx={idx}; keys={sorted(example.keys())}"
+                )
+            if native_messages is not None:
+                messages = native_messages
+            else:
+                messages = [{"role": "user", "content": f"{fallback_instruction}\n\n{plain_text}"}]
             return {
                 "data_source": "math_dapo",
-                "prompt": [{"role": "user", "content": f"{prompt_text} {instruction}"}],
+                "prompt": messages,
                 "ability": "math",
-                "reward_model": {"style": "rule", "ground_truth": str(answer)},
+                "reward_model": {"style": "rule", "ground_truth": answer},
                 "extra_info": {"split": split, "index": idx},
             }
         return process_fn
 
     split = ds.train_test_split(test_size=0.05, seed=42)
-    split["train"].map(make_map_fn("train"), with_indices=True).to_parquet(str(train_path))
-    split["test"].map(make_map_fn("test"), with_indices=True).to_parquet(str(val_path))
+    split["train"].map(make_map_fn("train"), with_indices=True, remove_columns=split["train"].column_names).to_parquet(str(train_path))
+    split["test"].map(make_map_fn("test"), with_indices=True, remove_columns=split["test"].column_names).to_parquet(str(val_path))
     return str(train_path), str(val_path)
 
 
@@ -253,38 +295,31 @@ def _prepare_posterior_math_dataset(output_dir: Path) -> tuple[str, str]:
 
     def make_map_fn(split: str):
         def process_fn(example, idx):
-            prompt_text = example.get("prompt") or example.get("problem") or example.get("question")
-            answer = (
-                example.get("answer")
-                or example.get("ground_truth")
-                or example.get("solution")
-                or ""
-            )
-            if isinstance(answer, str) and "\\boxed{" in answer:
-                try:
-                    answer = _extract_boxed_answer(answer)
-                except ValueError:
-                    pass
+            _, prompt_text, answer = _extract_dapo_prompt_and_answer(example)
+            if not answer:
+                raise ValueError(
+                    f"Empty ground_truth extracted for posterior_math row idx={idx}; keys={sorted(example.keys())}"
+                )
             return {
                 "data_source": "posterior_math",
                 "prompt": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": str(prompt_text)},
+                    {"role": "user", "content": prompt_text},
                 ],
                 "ability": "math",
-                "reward_model": {"style": "rule", "ground_truth": str(answer)},
+                "reward_model": {"style": "rule", "ground_truth": answer},
                 "extra_info": {
                     "split": split,
                     "index": idx,
                     "reward_schema": "posterior_think_answer_math",
-                    "question": str(prompt_text),
+                    "question": prompt_text,
                 },
             }
         return process_fn
 
     split = ds.train_test_split(test_size=0.05, seed=42)
-    split["train"].map(make_map_fn("train"), with_indices=True).to_parquet(str(train_path))
-    split["test"].map(make_map_fn("test"), with_indices=True).to_parquet(str(val_path))
+    split["train"].map(make_map_fn("train"), with_indices=True, remove_columns=split["train"].column_names).to_parquet(str(train_path))
+    split["test"].map(make_map_fn("test"), with_indices=True, remove_columns=split["test"].column_names).to_parquet(str(val_path))
     return str(train_path), str(val_path)
 
 
