@@ -846,7 +846,8 @@ def _(ALL_RECIPES, hw_info, mo):
     run_mode = mo.ui.radio(
         options={
             "🎯 Single Variant Run": "single",
-            "🏆 Multi-Variant Tournament Queue (Sequential)": "tournament",
+            "📚 Track I-A Queue: 12 Controlled Original Papers (Sequential, Auto-Skips Finished HF Runs)": "track1_papers",
+            "🏆 Track II Queue: Custom / Top-10 Hybrids Tournament (Sequential)": "tournament",
             "🎛️ Custom Mix Switchboard (Design Your Own)": "custom",
         },
         value="🎯 Single Variant Run",
@@ -899,8 +900,11 @@ def _(ALL_RECIPES, hw_info, mo):
     model_picker = mo.ui.dropdown(
         options=[
             "Qwen/Qwen2.5-0.5B-Instruct",
+            "Qwen/Qwen2.5-1.5B",
             "Qwen/Qwen2.5-1.5B-Instruct",
             "Qwen/Qwen2.5-Math-1.5B",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+            "Qwen/Qwen2.5-3B",
             "Qwen/Qwen2.5-3B-Instruct",
             "Qwen/Qwen2.5-7B-Instruct",
         ],
@@ -915,8 +919,21 @@ def _(ALL_RECIPES, hw_info, mo):
         full_width=True,
     )
     dataset_picker = mo.ui.dropdown(
-        options=["math", "gsm8k", "dapo_math_17k", "aime", "amc", "amir_gsm8k", "posterior_math"],
-        value="math",
+        options=[
+            "gsm8k",
+            "math",
+            "dapo_math_17k",
+            "gpqa",
+            "aime",
+            "amc",
+            "amir_gsm8k",
+            "posterior_math",
+            "mbpp",
+            "humaneval",
+            "livecodebench",
+            "code_contests",
+        ],
+        value="gsm8k",
         label="Dataset Preset",
     )
     rollout_n_slider = mo.ui.dropdown(
@@ -927,7 +944,7 @@ def _(ALL_RECIPES, hw_info, mo):
     train_bsz_input = mo.ui.number(value=64, start=8, step=8, label="Prompt Batch Size (train_batch_size)")
     mini_bsz_input = mo.ui.number(value=32, start=8, step=8, label="PPO Mini-Batch Size")
     micro_bsz_input = mo.ui.number(value=8, start=2, step=2, label="Micro-Batch Size / GPU")
-    max_resp_len_input = mo.ui.number(value=2048, start=256, step=256, label="Max Response Length")
+    max_resp_len_input = mo.ui.number(value=1024, start=256, step=256, label="Max Response Length")
     epochs_input = mo.ui.number(value=1, start=1, step=1, label="Total Epochs")
     max_steps_input = mo.ui.number(
         value=0,
@@ -1075,6 +1092,24 @@ def _(
         if run_mode.value == "single":
             _key = single_variant_picker.value
             selected_entries.append((_key, copy.deepcopy(ALL_RECIPES[_key])))
+        elif run_mode.value == "track1_papers":
+            _track1_order = [
+                "paper_base_grpo",
+                "paper_dr_grpo",
+                "paper_dapo",
+                "paper_tr_grpo",
+                "paper_krpo",
+                "paper_ms_grpo",
+                "paper_lambda_grpo",
+                "paper_daro",
+                "paper_tic_grpo",
+                "paper_grpo_lead",
+                "paper_rewarding_unlikely",
+                "paper_info_grpo",
+            ]
+            for _key in _track1_order:
+                if _key in ALL_RECIPES:
+                    selected_entries.append((_key, copy.deepcopy(ALL_RECIPES[_key])))
         elif run_mode.value == "tournament":
             for _key in tournament_picker.value:
                 selected_entries.append((_key, copy.deepcopy(ALL_RECIPES[_key])))
@@ -1330,6 +1365,16 @@ def _(
             else [str(_py_bin), "-m", "pip", "install", "--no-cache-dir", "datasets>=3.6.0,<4.0.0", "fsspec>=2024.6.1,<=2025.9.0", "huggingface-hub>=0.34.0,<1.0.0", "pyarrow>=19.0.0,<21.0.0"]
         )
         subprocess.run(_fix_cmd, check=False)
+
+    if any(p["dataset_preset"] in {"mbpp", "humaneval", "livecodebench", "code_contests"} for p in _active_plans):
+        if subprocess.run([str(_py_bin), "-c", "import pyext"], capture_output=True, check=False).returncode != 0:
+            _uv_exe = shutil.which("uv") or "/usr/local/bin/uv"
+            subprocess.run(
+                [_uv_exe, "pip", "install", "--python", str(_py_bin), "pyext"]
+                if Path(_uv_exe).exists()
+                else [str(_py_bin), "-m", "pip", "install", "--no-cache-dir", "pyext"],
+                check=False,
+            )
 
     run_summaries: list[dict] = []
 
