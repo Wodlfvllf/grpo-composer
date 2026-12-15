@@ -331,16 +331,38 @@ def _get_uid_groups(data: Any, batch_size: int) -> dict[Any, list[int]]:
 
 
 
+def _local_cfg_get(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            val = getter(key, None)
+            if val is not None:
+                return val
+        except TypeError:
+            pass
+    return getattr(obj, key, None)
+
+
 def _parse_reward_pipeline(config: Any) -> list[str]:
-    pipeline = _cfg_get(config, "composer_reward_pipeline", None)
+    # Check explicit config (and nested config.composer) for both aliases before
+    # falling back to global _COMPOSER_CONFIG, so a stale global alias cannot
+    # shadow an explicit local `reward_pipeline` key.
+    pipeline = _local_cfg_get(config, "composer_reward_pipeline")
     if pipeline is None:
-        pipeline = _cfg_get(config, "reward_pipeline", None)
+        pipeline = _local_cfg_get(config, "reward_pipeline")
 
     if pipeline is None:
-        nested = _cfg_get(config, "composer", None)
-        pipeline = _cfg_get(nested, "composer_reward_pipeline", None)
+        nested = _local_cfg_get(config, "composer")
+        pipeline = _local_cfg_get(nested, "composer_reward_pipeline")
         if pipeline is None:
-            pipeline = _cfg_get(nested, "reward_pipeline", [])
+            pipeline = _local_cfg_get(nested, "reward_pipeline")
+
+    if pipeline is None:
+        pipeline = _cfg_get(config, "composer_reward_pipeline", None)
+    if pipeline is None:
+        pipeline = _cfg_get(config, "reward_pipeline", [])
 
     if isinstance(pipeline, str):
         pipeline = [item.strip() for item in pipeline.split(",") if item.strip()]

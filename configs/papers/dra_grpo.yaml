@@ -1,59 +1,52 @@
 # ──────────────────────────────────────────────────────
 # DRA-GRPO — Diversity-aware Reward Adjustment for GRPO
 # Paper: https://arxiv.org/abs/2505.09655
+# Official repo: https://github.com/xiwenc1/DRA-GRPO
 # ──────────────────────────────────────────────────────
-# Key changes from base GRPO:
-#   1. Weighted math reward stack: format + accuracy/cosine correctness.
-#   2. Diversity-adjusted reward: R'(q, o_i) = R(q, o_i) / (1 + SMI_i)
-#      where SMI_i is the groupwise semantic-density row sum excluding self.
-#   3. Penalizes redundant responses that merely replicate others.
+# Key change from Base GRPO (pure 1-variable ablation):
+#   - Diversity-adjusted reward: R'(q, o_i) = R(q, o_i) / (1 + SMI_i)
+#     where SMI_i = Σ_{j≠i} max(0, cos(e_i, e_j)) using Jina v2 small embeddings.
+#   - Uses each dataset's native verifier (openai/gsm8k, lighteval/MATH, math_dapo)
+#     with non-negative correctness {0, 1} so validation Pass@1 stays apples-to-apples
+#     and negative rewards never invert the sign of 1 / (1 + SMI_i).
+#   - Note: For DeepSeek-R1-Distill <think> runs matching Open-RS format+cosine rewards,
+#     opt into custom_reward_function.path=grpo_composer/rewards/dra_math.py explicitly.
 #
 # Components:
 #   Advantage:     Standard GRPO (base)
-#   Clipping:      Symmetric (base)
+#   Clipping:      Symmetric (base, ε=0.2)
 #   Aggregation:   Token mean (base)
-#   Regularizer:   KL (base)
-#   Reward:        DRA math scorer + DiversityAdjustedRewardCalculator
-#
-# Note: Diversity reward calculation requires pairwise similarity
-#       computation at rollout time — handled by training loop.
+#   Regularizer:   Schulman k3 KL (base, β=0.01; official DRA-GRPO uses k3 KL)
+#   Reward:        Native dataset verifier + DiversityAdjustedRewardCalculator (Jina v2)
 
 algorithm:
   adv_estimator: grpo
-
-custom_reward_function:
-  path: grpo_composer/rewards/dra_math.py
-  name: compute_score
-  reward_kwargs:
-    # Paper-style default: format reward plus cosine-scaled correctness.
-    reward_components:
-      format: 1.0
-      cosine: 2.0
-    format_mode: think_close
-    cosine_min_value_wrong: -1.0
-    cosine_max_value_wrong: -0.5
-    cosine_min_value_correct: 0.5
-    cosine_max_value_correct: 1.0
-    cosine_max_len: 3584
 
 actor_rollout_ref:
   rollout:
     # DRA-GRPO needs >1 completions per prompt to compute pairwise similarity.
     n: 4
   actor:
+    # Instantiate veRL's reference policy for ref_log_prob; composer owns KL weight.
+    use_kl_loss: true
+    kl_loss_coef: 0.0
+    kl_loss_type: low_var_kl
     policy_loss:
       loss_mode: composer
+
 composer:
   clip_ratio: 0.2
   clip_mode: symmetric
   agg_mode: token_mean
-  regularizer: none
-  reg_coef: 0.0
+  regularizer: kl
+  kl_type: low_var_kl
+  reg_coef: 0.01
   reward_pipeline: ["diversity_adjusted"]
-  # DRA should reweight the full scalar reward stack, not just binary correctness.
-  diversity_reward_source: score
-  # Paper-faithful path: use a frozen semantic encoder over decoded completions.
-  # Set to actor_hidden for the cheaper approximation using policy hidden states.
+  # Always apply 1/(1 + SMI) to non-negative correctness {0, 1} so negative
+  # raw rewards (e.g. math_dapo {-1, +1}) never invert DRA's diversity penalty.
+  diversity_reward_source: correctness
+  # Official DRA-GRPO encoder (runs on CPU in TaskRunner -> 0 GPU VRAM, ~14s/step).
+  # Set to actor_hidden for zero-encoder approximation using policy hidden states.
   diversity_embedding_source: sentence_encoder
   diversity_embedding_model: jinaai/jina-embeddings-v2-small-en
   diversity_embedding_backend: auto

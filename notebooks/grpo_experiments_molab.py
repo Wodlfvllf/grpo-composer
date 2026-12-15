@@ -546,7 +546,7 @@ def _(Path, resolved_repo_root, yaml):
             "config": {
                 "algorithm": {"adv_estimator": "grpo", **_dapo_filter_block(True)},
                 "actor_rollout_ref": {"actor": {"policy_loss": {"loss_mode": "composer"}}, "rollout": {"n": 8}},
-                "composer": {"clip_mode": "asymmetric", "clip_ratio": 0.2, "clip_ratio_low": 0.2, "clip_ratio_high": 0.28, "agg_mode": "global_token", "regularizer": "none", "reg_coef": 0.0, "reward_pipeline": ["diversity_adjusted"], "diversity_reward_source": "score", "diversity_embedding_source": "actor_hidden", "diversity_epsilon": 1e-6},
+                "composer": {"clip_mode": "asymmetric", "clip_ratio": 0.2, "clip_ratio_low": 0.2, "clip_ratio_high": 0.28, "agg_mode": "global_token", "regularizer": "none", "reg_coef": 0.0, "reward_pipeline": ["diversity_adjusted"], "diversity_reward_source": "correctness", "diversity_embedding_source": "actor_hidden", "diversity_epsilon": 1e-6},
                 "trainer": {"balance_batch": False},
             },
         },
@@ -631,7 +631,7 @@ def _(Path, resolved_repo_root, yaml):
             "config": {
                 "algorithm": {"adv_estimator": "grpo", **_dapo_filter_block(True)},
                 "actor_rollout_ref": {"actor": {"use_dynamic_bsz": False, "shuffle": False, "ppo_micro_batch_size_per_gpu": 8, "policy_loss": {"loss_mode": "composer"}}, "rollout": {"n": 8}},
-                "composer": {"clip_mode": "symmetric", "clip_ratio": 0.2, "agg_mode": "token_mean", "regularizer": "preference", "reg_coef": 0.05, "beta_dpo": 0.1, "delta_reward": 0.01, "reward_pipeline": ["diversity_adjusted"], "diversity_embedding_source": "actor_hidden"},
+                "composer": {"clip_mode": "symmetric", "clip_ratio": 0.2, "agg_mode": "token_mean", "regularizer": "preference", "reg_coef": 0.05, "beta_dpo": 0.1, "delta_reward": 0.01, "reward_pipeline": ["diversity_adjusted"], "diversity_reward_source": "correctness", "diversity_embedding_source": "actor_hidden"},
                 "trainer": {"balance_batch": False},
             },
         },
@@ -785,7 +785,7 @@ def _(Path, resolved_repo_root, yaml):
             "config": {
                 "algorithm": {"adv_estimator": "unbiased_grpo", "norm_adv_by_std_in_grpo": False, **_dapo_filter_block(True)},
                 "actor_rollout_ref": {"actor": {"policy_loss": {"loss_mode": "composer"}}, "rollout": {"n": 8}},
-                "composer": {"clip_mode": "trajectory", "clip_ratio": 0.2, "clip_ratio_high": 1.28, "agg_mode": "trajectory_level", "regularizer": "none", "reg_coef": 0.0, "reward_pipeline": ["diversity_adjusted"], "diversity_embedding_source": "actor_hidden"},
+                "composer": {"clip_mode": "trajectory", "clip_ratio": 0.2, "clip_ratio_high": 1.28, "agg_mode": "trajectory_level", "regularizer": "none", "reg_coef": 0.0, "reward_pipeline": ["diversity_adjusted"], "diversity_reward_source": "correctness", "diversity_embedding_source": "actor_hidden"},
                 "trainer": {"balance_batch": False},
             },
         },

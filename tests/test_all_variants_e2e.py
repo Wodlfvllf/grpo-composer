@@ -262,6 +262,7 @@ def _run_variant_forward_backward(slug: str, raw_cfg: dict[str, Any]) -> dict[st
         assert aux_p.grad.abs().sum().item() > 0.0, f"[{slug}] Zero aux parameter grad!"
 
     clear_composer_batch_context()
+    set_composer_config({})
     return metrics
 
 
@@ -335,8 +336,64 @@ def test_dra_math_accepts_omegaconf_dictconfig_and_negative_cosine_smi_stays_pos
         ground_truth="42",
         reward_components=omega_components,
     )
+    assert res["acc"] == 1.0
     assert res["composer_correctness"] == 1.0
     assert res["dra_format_reward"] == 1.0
+
+    # Official xiwenc1/DRA-GRPO (grpo.py:78): format=1.0 + 2*cosine_wrong([-0.5, 0.0]) stays >= 0.0
+    wrong_res = dra_math.compute_score(
+        data_source="math",
+        solution_str="<think>wrong reasoning\n</think>\n\\boxed{99}",
+        ground_truth="42",
+        reward_components=omega_components,
+    )
+    assert wrong_res["acc"] == 0.0
+    assert wrong_res["score"] >= 0.0
+
+    # Verify dra_grpo.yaml & dra_dr_grpo.yaml preserve native dataset verifier and avoid negative-reward inversion
+    dra_grpo_cfg = yaml.safe_load((REPO_ROOT / "configs" / "papers" / "dra_grpo.yaml").read_text(encoding="utf-8"))
+    dra_dr_cfg = yaml.safe_load((REPO_ROOT / "configs" / "papers" / "dra_dr_grpo.yaml").read_text(encoding="utf-8"))
+    assert "custom_reward_function" not in dra_grpo_cfg
+    assert "custom_reward_function" not in dra_dr_cfg
+    assert dra_grpo_cfg["composer"]["diversity_reward_source"] == "correctness"
+    assert dra_dr_cfg["composer"]["diversity_reward_source"] == "correctness"
+    assert composer_needs_reference_policy(OmegaConf.create(dra_grpo_cfg)) is True
+    assert composer_needs_reference_policy(OmegaConf.create(dra_dr_cfg)) is False
+
+    # Even with signed {-1, +1} raw rewards (math_dapo), diversity_reward_source='correctness' keeps wrong=0 (no sign flip)
+    # and strictly rewards unique correct solutions (1.0) over duplicate correct copies (0.5).
+    mask = torch.ones((4, 4), dtype=torch.float32)
+    signed_token_rewards = torch.zeros((4, 4), dtype=torch.float32)
+    signed_token_rewards[:, 3] = torch.tensor([-1.0, 1.0, 1.0, 1.0])
+    hid = torch.zeros((4, 4, 3), dtype=torch.float32)
+    hid[0, :, :] = torch.tensor([1.0, 0.0, 0.0])  # wrong
+    hid[1, :, :] = torch.tensor([0.0, 1.0, 0.0])  # correct copy A
+    hid[2, :, :] = torch.tensor([0.0, 1.0, 0.0])  # correct copy B (identical to A -> SMI=1 -> 0.5)
+    hid[3, :, :] = torch.tensor([0.0, 0.0, 1.0])  # unique correct C (orthogonal -> SMI=0 -> 1.0)
+    batch = _MockBatch(
+        batch={
+            "token_level_rewards": signed_token_rewards,
+            "response_mask": mask,
+            "hidden_states": hid,
+            "response_hidden_states": hid,
+        },
+        non_tensor_batch={"uid": np.array(["q0"] * 4, dtype=object)},
+        meta_info={},
+    )
+    out_batch = composer_compute_advantage(
+        batch,
+        adv_estimator="grpo",
+        num_repeat=4,
+        norm_adv_by_std_in_grpo=True,
+        config={
+            "reward_pipeline": ["diversity_adjusted"],
+            "diversity_reward_source": "correctness",
+            "diversity_embedding_source": "actor_hidden",
+            "diversity_epsilon": 1e-6,
+        },
+    )
+    adj_seq = out_batch.batch["composer_dra_adjusted_rewards"]
+    assert torch.allclose(adj_seq, torch.tensor([0.0, 0.5, 0.5, 1.0]), atol=1e-5)
 
     # Opposite hidden vectors have cosine = -1.0; clamped non-negative SMI keeps weight = 1.0 (never negative or inf!)
     rewards = torch.tensor([[1.0, 1.0]])

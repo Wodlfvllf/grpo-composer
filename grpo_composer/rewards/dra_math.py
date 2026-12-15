@@ -158,11 +158,11 @@ def compute_score(
     cosine_weight: float | None = None,
     format_mode: str = "think_close",
     tol: float = 1e-3,
-    cosine_min_value_wrong: float = -1.0,
+    cosine_min_value_wrong: float = 0.0,
     cosine_max_value_wrong: float = -0.5,
     cosine_min_value_correct: float = 0.5,
     cosine_max_value_correct: float = 1.0,
-    cosine_max_len: int = 3584,
+    cosine_max_len: int = 1000,
     **_: Any,
 ) -> dict[str, float]:
     """Compute a DRA-style scalar reward and expose component rewards."""
@@ -203,6 +203,7 @@ def compute_score(
 
     return {
         "score": float(total),
+        "acc": float(correctness),
         "composer_correctness": float(correctness),
         "dra_accuracy_reward": float(accuracy_reward),
         "dra_format_reward": float(format_reward),

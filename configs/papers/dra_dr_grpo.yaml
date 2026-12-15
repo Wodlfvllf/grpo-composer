@@ -1,31 +1,19 @@
 # ──────────────────────────────────────────────────────
 # DRA-Dr.GRPO — DRA reward shaping with Dr.GRPO unbiased optimizer
 # Paper: https://arxiv.org/abs/2505.09655
+# Official repo: https://github.com/xiwenc1/DRA-GRPO
 # ──────────────────────────────────────────────────────
-# The paper's strongest reported setting combines DRA with Dr.GRPO:
-#   1. DRA diversity-aware scalar reward reweighting.
-#   2. No response-length normalization in policy loss.
-#   3. No per-question std normalization in advantage.
-#   4. No KL penalty.
+# Pure 1-variable ablation over Dr.GRPO (adds DRA diversity reweighting):
+#   1. DRA diversity-aware reward reweighting R'(q, o_i) = R(q, o_i) / (1 + SMI_i)
+#      over non-negative native dataset correctness {0, 1}.
+#   2. Constant MAX_TOKENS token_sum aggregation (no 1/|o_i| length bias).
+#   3. Unbiased advantage (no 1/std question-difficulty bias).
+#   4. No KL penalty (matches configs/papers/dr_grpo.yaml).
 
 algorithm:
   adv_estimator: unbiased_grpo
   norm_adv_by_std_in_grpo: false
   use_kl_in_reward: false
-
-custom_reward_function:
-  path: grpo_composer/rewards/dra_math.py
-  name: compute_score
-  reward_kwargs:
-    reward_components:
-      format: 1.0
-      cosine: 2.0
-    format_mode: think_close
-    cosine_min_value_wrong: -1.0
-    cosine_max_value_wrong: -0.5
-    cosine_min_value_correct: 0.5
-    cosine_max_value_correct: 1.0
-    cosine_max_len: 3584
 
 actor_rollout_ref:
   rollout:
@@ -43,7 +31,7 @@ composer:
   regularizer: none
   reg_coef: 0.0
   reward_pipeline: ["diversity_adjusted"]
-  diversity_reward_source: score
+  diversity_reward_source: correctness
   diversity_embedding_source: sentence_encoder
   diversity_embedding_model: jinaai/jina-embeddings-v2-small-en
   diversity_embedding_backend: auto
