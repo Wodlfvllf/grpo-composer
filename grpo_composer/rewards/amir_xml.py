@@ -143,6 +143,7 @@ def compute_score(
 
     return {
         "score": float(total),
+        "acc": float(correctness_binary),
         "composer_correctness": float(correctness_binary),
         "amir_correctness_reward": float(correctness),
         "amir_format_reward": float(strict_format),

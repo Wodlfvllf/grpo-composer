@@ -927,6 +927,8 @@ def _(ALL_RECIPES, hw_info, mo):
             "aime",
             "amc",
             "amir_gsm8k",
+            "amir_math",
+            "amir_dapo_math_17k",
             "posterior_math",
             "mbpp",
             "humaneval",
@@ -1196,6 +1198,19 @@ def _(
             _actor["ppo_mini_batch_size"] = max(int(_eff_micro), mini_bsz)
 
             _preset = _item.get("forced_preset") or _cfg.get("data", {}).get("preset") or dataset_picker.value
+            _crf_path = str((_cfg.get("custom_reward_function") or {}).get("path", "") or "")
+            if _crf_path.endswith("amir_xml.py"):
+                _amir_preset_map = {
+                    "gsm8k": "amir_gsm8k",
+                    "math": "amir_math",
+                    "dapo_math_17k": "amir_dapo_math_17k",
+                }
+                if _preset in _amir_preset_map:
+                    _mapped = _amir_preset_map[_preset]
+                    warnings_list.append(
+                        f"[{_slug}] Auto-wrapped dataset `{_preset}` -> `{_mapped}` so prompts include AMIR's XML `<think>/<answer>` system prompt matching `amir_xml.py`."
+                    )
+                    _preset = _mapped
             _selected_model = custom_model_input.value.strip() or model_picker.value
             _model_short = Path(_selected_model.rstrip("/")).name.lower().replace(" ", "-")
 
@@ -1480,8 +1495,10 @@ def _(
             )
             if not _is_smoke:
                 _extra_parts.append("++trainer.val_before_train=true")
-            if _plan["dataset_preset"] in {"gsm8k", "amir_gsm8k"}:
+            if _plan["dataset_preset"] == "gsm8k":
                 _extra_parts.append("++data.max_prompt_length=256")
+            elif _plan["dataset_preset"] == "amir_gsm8k":
+                _extra_parts.append("++data.max_prompt_length=512")
         if _plan["debug"]:
             _extra_parts.append("++algorithm.filter_groups.debug=true")
         if _plan["extra_overrides"]:
@@ -1503,6 +1520,9 @@ def _(
         )
 
         _overlay_file = resolved_repo_root / "configs" / "data" / f"{_plan['dataset_preset']}.yaml"
+        if not _overlay_file.exists() and str(_plan["dataset_preset"]).startswith("amir_"):
+            _base_preset = str(_plan["dataset_preset"])[len("amir_"):]
+            _overlay_file = resolved_repo_root / "configs" / "data" / f"{_base_preset}.yaml"
         if _overlay_file.exists():
             _overrides = composer_yaml_to_overrides(_overlay_file) + _overrides
 

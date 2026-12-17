@@ -120,6 +120,116 @@ def _prepare_amir_gsm8k_dataset(output_dir: Path, *, calibration: bool = False) 
     val_dataset.to_parquet(str(val_path))
     return str(train_path), str(val_path)
 
+
+def _strip_dapo_minerva_boilerplate(text: str) -> str:
+    """Remove DAPO-Math-17k's native `Answer: $Answer` wrapper when re-prompting with XML tags."""
+    cleaned = str(text or "").strip()
+    prefix_re = re.compile(
+        r"^Solve the following math problem step by step\."
+        r"\s*The last line of your response should be of the form Answer:\s*\$Answer[^\n]*\n+",
+        re.IGNORECASE,
+    )
+    suffix_re = re.compile(
+        r"\n+Remember to put your answer on its own line after\s*[\"']?Answer:?[\"']?\.?\s*$",
+        re.IGNORECASE,
+    )
+    cleaned = prefix_re.sub("", cleaned)
+    cleaned = suffix_re.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _prepare_amir_math_dataset(output_dir: Path, *, calibration: bool = False) -> tuple[str, str]:
+    """lighteval/MATH-Hard wrapped in AMIR-GRPO's XML system prompt."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prompt_mode = "calibrated" if calibration else "base"
+    train_path = output_dir / f"train_amir_math_{prompt_mode}.parquet"
+    val_path = output_dir / f"test_amir_math_{prompt_mode}.parquet"
+
+    if train_path.exists() and val_path.exists():
+        return str(train_path), str(val_path)
+
+    dataset = load_dataset("lighteval/MATH-Hard")
+    system_prompt = _amir_xml_system_prompt(calibration)
+
+    def make_map_fn(split: str):
+        def process_fn(example, idx):
+            solution = _extract_boxed_answer(example["solution"])
+            return {
+                "data_source": "amir_math",
+                "prompt": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": example["problem"]},
+                ],
+                "ability": "math",
+                "reward_model": {
+                    "style": "rule",
+                    "ground_truth": solution,
+                },
+                "extra_info": {
+                    "split": split,
+                    "index": idx,
+                    "reward_schema": f"amir_xml_{prompt_mode}",
+                    "calibration": calibration,
+                },
+            }
+
+        return process_fn
+
+    train_dataset = dataset["train"].map(make_map_fn("train"), with_indices=True)
+    val_dataset = dataset["test"].map(make_map_fn("test"), with_indices=True)
+    train_dataset.to_parquet(str(train_path))
+    val_dataset.to_parquet(str(val_path))
+    return str(train_path), str(val_path)
+
+
+def _prepare_amir_dapo_math_17k_dataset(output_dir: Path, *, calibration: bool = False) -> tuple[str, str]:
+    """Deduplicated DAPO-Math-17k wrapped in AMIR-GRPO's XML system prompt."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prompt_mode = "calibrated" if calibration else "base"
+    train_path = output_dir / f"train_amir_dapo_math_{prompt_mode}.parquet"
+    val_path = output_dir / f"test_amir_dapo_math_{prompt_mode}.parquet"
+
+    if _dapo_cache_is_valid(train_path, val_path):
+        return str(train_path), str(val_path)
+
+    ds = load_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train")
+    ds = _deduplicate_dapo_dataset(ds)
+    system_prompt = _amir_xml_system_prompt(calibration)
+
+    def make_map_fn(split: str):
+        def process_fn(example, idx):
+            _, plain_text, answer = _extract_dapo_prompt_and_answer(example)
+            if not answer:
+                raise ValueError(
+                    f"Empty ground_truth extracted for amir_dapo_math_17k row idx={idx}; keys={sorted(example.keys())}"
+                )
+            question = _strip_dapo_minerva_boilerplate(plain_text)
+            return {
+                "data_source": "amir_dapo_math_17k",
+                "prompt": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": question},
+                ],
+                "ability": "math",
+                "reward_model": {
+                    "style": "rule",
+                    "ground_truth": answer,
+                },
+                "extra_info": {
+                    "split": split,
+                    "index": idx,
+                    "reward_schema": f"amir_xml_{prompt_mode}",
+                    "calibration": calibration,
+                },
+            }
+
+        return process_fn
+
+    split = ds.train_test_split(test_size=0.05, seed=42)
+    split["train"].map(make_map_fn("train"), with_indices=True, remove_columns=split["train"].column_names).to_parquet(str(train_path))
+    split["test"].map(make_map_fn("test"), with_indices=True, remove_columns=split["test"].column_names).to_parquet(str(val_path))
+    return str(train_path), str(val_path)
+
 def _extract_boxed_answer(solution: str) -> str:
     """Extract content inside the last \\boxed{...} from a MATH solution."""
     idx = solution.rfind("\\boxed{")
@@ -693,6 +803,9 @@ def _prepare_livecodebench_dataset(output_dir: Path) -> tuple[str, str]:
 _PRESET_REGISTRY = {
     "gsm8k":           ("gsm8k",          _prepare_gsm8k_dataset),
     "amir_gsm8k":      ("amir_gsm8k",     _prepare_amir_gsm8k_dataset),
+    "amir_math":       ("amir_math",      _prepare_amir_math_dataset),
+    "amir_dapo_math_17k": ("amir_dapo_math_17k", _prepare_amir_dapo_math_17k_dataset),
+    "amir_dapo":       ("amir_dapo_math_17k", _prepare_amir_dapo_math_17k_dataset),
     "math":            ("lighteval_math", _prepare_light_eval_maths_dataset),
     "math-hard":       ("lighteval_math", _prepare_light_eval_maths_dataset),
     "lighteval":       ("lighteval_math", _prepare_light_eval_maths_dataset),
@@ -730,6 +843,6 @@ def _prepare_dataset(
             f"Supported: {sorted(_PRESET_REGISTRY)}"
         )
     subdir, fn = _PRESET_REGISTRY[preset]
-    if preset == "amir_gsm8k":
-        return _prepare_amir_gsm8k_dataset(DATA_ROOT / subdir, calibration=amir_calibration)
+    if preset in {"amir_gsm8k", "amir_math", "amir_dapo_math_17k", "amir_dapo"}:
+        return fn(DATA_ROOT / subdir, calibration=amir_calibration)
     return fn(DATA_ROOT / subdir)

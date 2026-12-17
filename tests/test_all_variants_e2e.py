@@ -565,3 +565,73 @@ def test_dapo_math_17k_dedup_prevents_leakage_and_invalidates_stale_cache(tmp_pa
     assert len(val_prompts) == len(val_rows)
     assert train_prompts.isdisjoint(val_prompts)
 
+
+def test_amir_grpo_xml_acc_config_and_multi_dataset_wrappers(tmp_path: Path, monkeypatch) -> None:
+    import pyarrow.parquet as pq
+    from datasets import Dataset, DatasetDict
+    import scripts.prepare_dataset as prep
+
+    # 1. amir_xml.compute_score exposes 'acc' for veRL val-core Pass@1 logging
+    ok = amir_xml.compute_score(
+        "amir_gsm8k", "<think>2+2=4</think>\n<answer>\\boxed{4}</answer>", "4"
+    )
+    bad = amir_xml.compute_score(
+        "amir_gsm8k", "<think>2+2=5</think>\n<answer>\\boxed{5}</answer>", "4"
+    )
+    assert ok["acc"] == 1.0 and ok["score"] > 2.5
+    assert bad["acc"] == 0.0 and bad["score"] < 1.0
+    assert ok["score"] - bad["score"] > 1.5  # exceeds official delta_reward=1.5
+
+    # 2. amir_grpo.yaml matches official reg_coef/delta_reward/k3 KL and does not hardcode data.preset
+    cfg = yaml.safe_load((REPO_ROOT / "configs" / "papers" / "amir_grpo.yaml").read_text(encoding="utf-8"))
+    assert "data" not in cfg or "preset" not in (cfg.get("data") or {})
+    assert cfg["actor_rollout_ref"]["actor"]["kl_loss_coef"] == pytest.approx(0.01)
+    assert cfg["actor_rollout_ref"]["actor"]["kl_loss_type"] == "low_var_kl"
+    assert cfg["composer"]["reg_coef"] == pytest.approx(0.02)
+    assert cfg["composer"]["delta_reward"] == pytest.approx(1.5)
+
+    # 3. amir_math wraps MATH-Hard with AMIR XML system prompt
+    fake_math = DatasetDict(
+        {
+            "train": Dataset.from_list([{"problem": "Compute 3+4.", "solution": "We get \\boxed{7}."}]),
+            "test": Dataset.from_list([{"problem": "Compute 5+6.", "solution": "We get \\boxed{11}."}]),
+        }
+    )
+    monkeypatch.setattr(prep, "load_dataset", lambda *a, **k: fake_math)
+    tr_p, va_p = prep._prepare_amir_math_dataset(tmp_path / "amir_math", calibration=False)
+    tr_row = pq.read_table(tr_p).to_pylist()[0]
+    assert tr_row["data_source"] == "amir_math"
+    assert tr_row["prompt"][0]["role"] == "system" and "<think>" in tr_row["prompt"][0]["content"]
+    assert tr_row["prompt"][1] == {"role": "user", "content": "Compute 3+4."}
+    assert tr_row["reward_model"]["ground_truth"] == "7"
+
+    # 4. amir_dapo_math_17k deduplicates AND strips conflicting `Answer: $Answer` boilerplate
+    dapo_rows = [
+        {
+            "data_source": "math_dapo",
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": (
+                        "Solve the following math problem step by step. The last line of your "
+                        "response should be of the form Answer: $Answer (without quotes) where "
+                        f"$Answer is the answer to the problem.\n\nFind x for #{i}.\n\n"
+                        'Remember to put your answer on its own line after "Answer:".'
+                    ),
+                }
+            ],
+            "reward_model": {"ground_truth": str(i)},
+        }
+        for i in range(20)
+    ] * 4
+    monkeypatch.setattr(prep, "load_dataset", lambda *a, **k: Dataset.from_list(dapo_rows))
+    tr_dp, va_dp = prep._prepare_amir_dapo_math_17k_dataset(tmp_path / "amir_dapo", calibration=False)
+    tr_dp_rows = pq.read_table(tr_dp).to_pylist()
+    va_dp_rows = pq.read_table(va_dp).to_pylist()
+    assert len(tr_dp_rows) + len(va_dp_rows) == 20
+    assert tr_dp_rows[0]["data_source"] == "amir_dapo_math_17k"
+    assert tr_dp_rows[0]["prompt"][0]["role"] == "system" and "<answer>" in tr_dp_rows[0]["prompt"][0]["content"]
+    assert "Answer: $Answer" not in tr_dp_rows[0]["prompt"][1]["content"]
+    assert "Find x for #" in tr_dp_rows[0]["prompt"][1]["content"]
+
+

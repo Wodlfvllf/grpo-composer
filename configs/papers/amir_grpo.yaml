@@ -17,8 +17,6 @@
 
 algorithm:
   adv_estimator: grpo
-data:
-  preset: amir_gsm8k
 reward_model:
   reward_manager: naive
   enable: false
@@ -37,8 +35,8 @@ custom_reward_function:
 actor_rollout_ref:
   actor:
     use_kl_loss: true
-    kl_loss_coef: 0.0
-    kl_loss_type: kl
+    kl_loss_coef: 0.01
+    kl_loss_type: low_var_kl
     use_dynamic_bsz: false
     shuffle: false
     ppo_micro_batch_size_per_gpu: 8
@@ -51,8 +49,12 @@ composer:
   clip_mode: symmetric
   agg_mode: token_mean
   regularizer: preference
-  reg_coef: 0.1
+  # Official AMIR-GRPO initializes lambda_reg=0.01 and bounds dynamic adaptation to [0.005, 0.05].
+  reg_coef: 0.02
   beta_dpo: 0.1
-  delta_reward: 0.0
+  # Official AMIR-GRPO (config.py:195) uses reward_margin=1.5 so minor XML tag
+  # differences (0.025..0.2) do not create noisy DPO pairs — only real correctness
+  # or calibration quality gaps (> 1.5) form contrastive preference pairs.
+  delta_reward: 1.5
 trainer:
   balance_batch: false
