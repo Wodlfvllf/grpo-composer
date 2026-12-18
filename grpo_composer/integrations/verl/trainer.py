@@ -484,6 +484,56 @@ def build_ranker(composer_cfg: Any) -> BaseRanker | None:
     raise ValueError(f"Unknown ranking_type '{ranking_type}'. Expected one of: heuristic, rrm")
 
 
+def _compute_grpo_outcome_advantage_fp64(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    *,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Numerically exact GRPO outcome advantage in float64 with constant-group zero guard.
+
+    Prevents IEEE-754 float32 sequential-reduction ULP drift on non-binary
+    identical-score groups (e.g., ``[2.8f] * 8`` summing to ``22.3999977f`` on
+    x86_64 CPU, where ``(x - mean) / (std + 1e-6)`` produced a phantom ``+0.19``
+    advantage on every 8/8 prompt instead of exact ``0.0``).
+    """
+    out_dtype = token_level_rewards.dtype
+    scores_f64 = (token_level_rewards * response_mask).to(torch.float64).sum(dim=-1)
+    adv_seq = torch.zeros_like(scores_f64)
+
+    groups: dict[Any, list[int]] = defaultdict(list)
+    for i in range(int(scores_f64.shape[0])):
+        groups[index[i]].append(i)
+
+    with torch.no_grad():
+        for indices in groups.values():
+            idx = torch.as_tensor(indices, device=scores_f64.device, dtype=torch.long)
+            group_scores = scores_f64.index_select(0, idx)
+            if len(indices) == 1:
+                if norm_adv_by_std_in_grpo:
+                    adv_seq[idx] = group_scores / (1.0 + epsilon)
+                else:
+                    adv_seq[idx] = group_scores
+                continue
+
+            # Exact constant-group guard: identical rewards in a group always have 0 advantage.
+            if bool((group_scores.max() == group_scores.min()).item()):
+                adv_seq[idx] = 0.0
+                continue
+
+            mean = group_scores.mean()
+            if norm_adv_by_std_in_grpo:
+                std = group_scores.std()
+                adv_seq[idx] = (group_scores - mean) / (std + epsilon)
+            else:
+                adv_seq[idx] = group_scores - mean
+
+    advantages = adv_seq.to(dtype=out_dtype).unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+
 def composer_compute_advantage(
     data: Any,
     adv_estimator: Any,
@@ -646,8 +696,8 @@ def composer_compute_advantage(
             )
         return data
 
-    if adv_estimator == AdvantageEstimator.GRPO:
-        advantages, returns = core_algos.compute_grpo_outcome_advantage(
+    if adv_estimator == AdvantageEstimator.GRPO or str(adv_estimator).strip().lower() == "grpo":
+        advantages, returns = _compute_grpo_outcome_advantage_fp64(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=data.batch["response_mask"],
             index=data.non_tensor_batch["uid"],

@@ -115,14 +115,16 @@ def _compute_groupwise(
     out = torch.zeros_like(scores)
     for indices in group_indices.values():
         idx = torch.tensor(indices, device=scores.device, dtype=torch.long)
-        group_scores = scores[idx].unsqueeze(0)
+        # Promote to float64 to avoid float32 sequential-reduction ULP drift on non-binary
+        # identical rewards (e.g. [2.8f] * 8 -> 1-ULP mean error / 1e-6 = +0.19 phantom adv).
+        group_scores = scores[idx].to(torch.float64).unsqueeze(0)
         group_adv = fn(group_scores)
         if group_adv.ndim != 2 or group_adv.shape[0] != 1 or group_adv.shape[1] != len(indices):
             raise ValueError(
                 "Advantage function must return shape (1, group_size), got "
                 f"{tuple(group_adv.shape)} for group size {len(indices)}"
             )
-        out[idx] = group_adv.squeeze(0)
+        out[idx] = group_adv.squeeze(0).to(dtype=scores.dtype)
     return out
 
 

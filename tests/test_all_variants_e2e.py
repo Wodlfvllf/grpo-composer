@@ -635,3 +635,51 @@ def test_amir_grpo_xml_acc_config_and_multi_dataset_wrappers(tmp_path: Path, mon
     assert "Find x for #" in tr_dp_rows[0]["prompt"][1]["content"]
 
 
+def test_grpo_fp64_constant_group_zero_guard_prevents_float32_ulp_phantom_advantage() -> None:
+    # Non-binary identical rewards (e.g., AMIR's 2.8 across G=7/8/9/11/13) triggered
+    # float32 ULP drift in veRL's compute_grpo_outcome_advantage: (x - mean)/(std + 1e-6) ≈ ±0.19!
+    for group_size in (7, 8, 9, 11, 13):
+        for val in (2.8, 2.3, 0.8, 0.275, 1.3):
+            mask = torch.ones((group_size, 6), dtype=torch.float32)
+            tok_r = torch.zeros((group_size, 6), dtype=torch.float32)
+            tok_r[:, 5] = float(val)
+            batch = _MockBatch(
+                batch={"token_level_rewards": tok_r, "response_mask": mask},
+                non_tensor_batch={"uid": np.array(["q0"] * group_size, dtype=object)},
+                meta_info={},
+            )
+            out = composer_compute_advantage(
+                batch,
+                adv_estimator="grpo",
+                num_repeat=group_size,
+                norm_adv_by_std_in_grpo=True,
+                config={},
+            )
+            assert torch.all(out.batch["advantages"] == 0.0), (
+                f"Expected exact 0.0 advantage for constant group (G={group_size}, val={val}), "
+                f"got {out.batch['advantages'][:, 0].tolist()}"
+            )
+
+    # Also verify exact match with standard GRPO on mixed groups (sum_i A_i == 0)
+    mask = torch.ones((8, 6), dtype=torch.float32)
+    tok_r = torch.zeros((8, 6), dtype=torch.float32)
+    tok_r[:6, 5] = 2.8
+    tok_r[6:, 5] = 0.8
+    batch = _MockBatch(
+        batch={"token_level_rewards": tok_r, "response_mask": mask},
+        non_tensor_batch={"uid": np.array(["q0"] * 8, dtype=object)},
+        meta_info={},
+    )
+    out = composer_compute_advantage(
+        batch,
+        adv_estimator="grpo",
+        num_repeat=8,
+        norm_adv_by_std_in_grpo=True,
+        config={},
+    )
+    seq_adv = out.batch["advantages"][:, 0]
+    assert abs(seq_adv.sum().item()) < 1e-6
+    assert (seq_adv[:6] > 0.0).all() and (seq_adv[6:] < 0.0).all()
+
+
+
