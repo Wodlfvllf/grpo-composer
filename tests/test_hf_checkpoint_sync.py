@@ -128,6 +128,7 @@ def test_upload_resume_and_csv_continuation_lifecycle(monkeypatch: pytest.Monkey
     (hf60_dir / "config.json").write_text('{"architectures": ["Qwen2ForCausalLM"]}', encoding="utf-8")
     torch.save({"batch_idx": 60}, step60_dir / "data.pt")
     torch.save({"rng": 1234}, step60_dir / "actor" / "extra_state_world_size_1_rank_0.pt")
+    torch.save({"params": torch.arange(8)}, step60_dir / "actor" / "daro.pt")
     (ckpt_root_1 / "latest_checkpointed_iteration.txt").write_text("60", encoding="utf-8")
 
     ok = upload_checkpoint_to_hf(
@@ -162,6 +163,8 @@ def test_upload_resume_and_csv_continuation_lifecycle(monkeypatch: pytest.Monkey
     assert (ckpt_root_2 / "latest_checkpointed_iteration.txt").read_text().strip() == "60"
     assert (ckpt_root_2 / "global_step_60" / "data.pt").is_file()
     assert (ckpt_root_2 / "global_step_60" / "actor" / "extra_state_world_size_1_rank_0.pt").is_file()
+    daro = torch.load(ckpt_root_2 / "global_step_60" / "actor" / "daro.pt", weights_only=True)
+    torch.testing.assert_close(daro["params"], torch.arange(8))
     assert (ckpt_root_2 / "global_step_60" / "actor" / "huggingface" / "model.safetensors").is_file()
 
     # Verify _StepMetricsCsvWriter preserves steps <= 60 and appends step 61..116 cleanly

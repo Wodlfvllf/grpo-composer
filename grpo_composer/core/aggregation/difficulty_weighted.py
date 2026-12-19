@@ -122,33 +122,15 @@ class DifficultyWeightedAggregation(AggregationFunction):
         all_weights = self._resolve_weights(device=device, dtype=dtype)
         weight_c = float(self.weight_c)
 
-        if s_valid.numel() == 0:
+        # Signed contributions add across microbatches because inv_valid uses
+        # the complete minibatch's per-bin token counts. Differentiate jointly.
+        contributions = inv_valid * s_valid
+        loss_main = (all_weights.index_select(0, mu_valid) * contributions).sum()
+        if not s_valid.numel():
             loss_main = s_j.sum() * 0.0
-            loss_weight_fit = s_j.sum() * 0.0
-        else:
-            if self.learnable and self.weight_params is not None:
-                # Decouple θ and w_μ gradients (DARO Eqs. 5-7):
-                # - Policy θ sees positive detached weights sg[w_μ] * L_μ(θ).
-                # - Weights w_μ minimize w_μ * |sg[L_μ(θ)]| - C * ln(w_μ), whose
-                #   unique convex stationary point is w_μ* = C / |L_μ| > 0 even when
-                #   the signed PPO surrogate L_μ(θ) is negative.
-                row_weights_detached = all_weights.detach().index_select(0, mu_valid)
-                loss_main = (row_weights_detached * inv_valid * s_valid).sum()
-
-                bin_signed_loss = torch.zeros((self.num_bins,), device=device, dtype=dtype)
-                bin_signed_loss.index_add_(0, mu_valid, (inv_valid * s_valid).detach())
-                if active_mu_ids.numel() > 0:
-                    active_weights_for_fit = all_weights.index_select(0, active_mu_ids)
-                    active_loss_mag = (
-                        bin_signed_loss.index_select(0, active_mu_ids).abs().clamp_min(self.epsilon)
-                    )
-                    loss_weight_fit = (active_weights_for_fit * active_loss_mag).sum()
-                else:
-                    loss_weight_fit = s_j.sum() * 0.0
-            else:
-                row_weights = all_weights.index_select(0, mu_valid)
-                loss_main = (row_weights * inv_valid * s_valid).sum()
-                loss_weight_fit = s_j.sum() * 0.0
+        bin_totals = kwargs.get("daro_bin_totals")
+        if bin_totals is not None:
+            bin_totals.index_add_(0, mu_valid, contributions.detach().to(bin_totals))
 
         if active_mu_ids.numel() == 0:
             loss_reg = s_j.sum() * 0.0
@@ -165,7 +147,7 @@ class DifficultyWeightedAggregation(AggregationFunction):
             log_weight_scale = kwargs.get("composer_daro_log_weight_scale")
 
         if main_loss_scale is None:
-            total_loss = loss_main + loss_weight_fit + loss_reg
+            total_loss = loss_main + loss_reg
         else:
             main_scale = torch.as_tensor(main_loss_scale, device=device, dtype=dtype)
             if main_scale.ndim != 0:
@@ -182,7 +164,7 @@ class DifficultyWeightedAggregation(AggregationFunction):
                 if not torch.isfinite(reg_scale) or float(reg_scale.detach().item()) < 0.0:
                     raise ValueError(f"daro_log_weight_scale must be non-negative, got {log_weight_scale!r}")
 
-            total_loss = ((loss_main + loss_weight_fit) / main_scale) + (loss_reg * (reg_scale / main_scale))
+            total_loss = (loss_main + loss_reg * reg_scale) / main_scale
 
         if self._debug_enabled():
             preview_n = min(self._debug_max_rows(), int(loss_per_token.shape[0]))

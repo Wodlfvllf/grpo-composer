@@ -732,7 +732,7 @@ def _(Path, resolved_repo_root, yaml):
             "title": "#21 Filtered DARO + Unbiased Adv",
             "family": "E. Difficulty Curricula",
             "tournament": True,
-            "hypothesis": "unbiased_grpo produces clean sqrt(mu(1-mu))-scaled bin losses, and DARO's convex log-barrier weights w_mu* = C/|L_mu| dynamically invert that bias.",
+            "hypothesis": "Tests whether DARO's learned weights on signed bin losses balance difficulty groups under unbiased_grpo.",
             "config": {
                 "algorithm": {"adv_estimator": "unbiased_grpo", "norm_adv_by_std_in_grpo": False, **_dapo_filter_block(True)},
                 "actor_rollout_ref": {"actor": {"use_dynamic_bsz": False, "shuffle": False, "ppo_micro_batch_size_per_gpu": 8, "policy_loss": {"loss_mode": "composer"}}, "rollout": {"n": 8}},
@@ -1180,6 +1180,8 @@ def _(
             _needs_grouped = _reg in {"preference", "mutual_info"} or _agg in {"group_learnable", "difficulty_weighted"} or _flow == "info_grpo"
 
             _eff_n = rollout_n
+            if _agg == "difficulty_weighted":
+                _comp["difficulty_bins"] = _eff_n
             if (_reg == "mutual_info" or _flow == "info_grpo") and _eff_n % 2 != 0:
                 _eff_n += 1
                 _cfg["actor_rollout_ref"]["rollout"]["n"] = _eff_n

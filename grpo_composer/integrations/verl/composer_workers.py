@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Optional
 
 _VERL_IMPORT_ERROR: Optional[Exception] = None
@@ -148,6 +149,12 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        super().save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+        if self.rank == 0:
+            self.actor.save_daro_state(Path(local_path))
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):  # type: ignore[override]
         """Support resuming FSDP actor directly from merged ``huggingface/`` safetensors."""
         if local_path is None:
@@ -155,6 +162,8 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
                 local_path=None, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
             )
 
+        if self._is_actor:
+            self.actor.stage_daro_state(Path(local_path))
         super().load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
@@ -162,8 +171,6 @@ class ComposerActorRolloutRefWorker(ActorRolloutRefWorker):
         # When save_contents=['hf_model', 'extra'] / load_contents=['extra'], FSDPCheckpointManager
         # restores RNG & lr_scheduler above while merged weights live in <local_path>/huggingface/.
         if self._is_actor and not getattr(self.checkpoint_manager, "should_load_model", True):
-            from pathlib import Path
-
             from .hf_checkpoint_sync import load_hf_safetensors_into_fsdp_model
 
             hf_dir = Path(local_path) / "huggingface"

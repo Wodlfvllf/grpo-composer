@@ -17,6 +17,7 @@ import logging
 import os
 from collections import defaultdict
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
@@ -102,6 +103,22 @@ else:
         ``compute_log_prob`` to add composer-specific behavior on top of
         veRL's :class:`DataParallelPPOActor`.
         """
+
+        def save_daro_state(self, directory: Path) -> None:
+            optimizer = getattr(self, "_composer_difficulty_optimizer", None)
+            if optimizer is not None:
+                torch.save({
+                    "spec": self._composer_difficulty_agg_spec,
+                    "params": self._composer_difficulty_agg_module.weight_params.detach().cpu(),
+                    "optimizer": optimizer.state_dict(),
+                }, directory / "daro.pt")
+
+        def stage_daro_state(self, directory: Path) -> None:
+            # The auxiliary module is created lazily from the first update's config.
+            path = directory / "daro.pt"
+            self._pending_daro_state = (
+                torch.load(path, map_location="cpu", weights_only=True) if path.exists() else None
+            )
 
         # ------------------------------------------------------------------
         # update_policy
@@ -429,6 +446,15 @@ else:
                                     f"num_bins={num_bins} lr={difficulty_lr}"
                                 )
 
+                        if hasattr(self, "_pending_daro_state"):
+                            state = self._pending_daro_state
+                            if state is None or state["spec"] != module_spec:
+                                raise ValueError("Missing or incompatible DARO checkpoint state; start a fresh run.")
+                            with torch.no_grad():
+                                module.weight_params.copy_(state["params"])
+                            self._composer_difficulty_optimizer.load_state_dict(state["optimizer"])
+                            del self._pending_daro_state
+
                     batch_context["composer_difficulty_agg_module"] = module
 
                 if agg_mode == "difficulty_weighted":
@@ -469,7 +495,9 @@ else:
                 else:
                     clear_composer_batch_context()
             except Exception as exc:
-                if _strict_validation_enabled():
+                if _strict_validation_enabled() or (
+                    isinstance(composer_cfg, Mapping) and composer_cfg.get("agg_mode") == "difficulty_weighted"
+                ):
                     raise RuntimeError(
                         "Composer worker preflight validation failed before actor update. "
                         f"Root cause: {type(exc).__name__}: {exc}"
@@ -641,7 +669,10 @@ else:
                                 groups[uid_key].append(idx)
 
                             bin_token_counts: dict[int, float] = defaultdict(float)
+                            bin_prompts = [0] * daro_num_bins
                             for uid_key, indices in groups.items():
+                                if rollout_n is not None and len(indices) != rollout_n:
+                                    raise ValueError("DARO requires complete prompt groups in each mini-batch.")
                                 idx_tensor = torch.as_tensor(indices, dtype=torch.long, device=mini_seq_rewards.device)
                                 prompt_rewards = mini_seq_rewards.index_select(0, idx_tensor)
                                 mu = float((prompt_rewards > 0).float().mean().item())
@@ -650,6 +681,7 @@ else:
                                     continue
                                 mu_bin = min(int(mu * daro_num_bins), daro_num_bins - 1)
                                 mini_uid_to_bin[uid_key] = mu_bin
+                                bin_prompts[mu_bin] += 1
                                 prompt_tokens = float(mini_token_counts.index_select(0, idx_tensor).sum().item())
                                 bin_token_counts[mu_bin] += prompt_tokens
 
@@ -684,6 +716,7 @@ else:
 
                             mini_batch.batch["daro_mu_id_row"] = mini_mu_id_row
                             mini_batch.batch["daro_inv_group_tokens_row"] = mini_inv_group_tokens_row
+                            bin_totals = torch.zeros(daro_num_bins, device=get_device_id(), dtype=torch.float32)
 
                             if os.environ.get("GRPO_COMPOSER_DEBUG") == "1":
                                 bin_token_counts_debug = {
@@ -977,6 +1010,7 @@ else:
                                 )
 
                                 loss_extra_kwargs["daro_mu_id_row"] = mu_id_row
+                                loss_extra_kwargs["daro_bin_totals"] = bin_totals
                                 loss_extra_kwargs["composer_daro_mu_id_row"] = mu_id_row
                                 loss_extra_kwargs["daro_inv_group_tokens_row"] = inv_group_tokens_row
                                 loss_extra_kwargs["composer_daro_inv_group_tokens_row"] = inv_group_tokens_row
@@ -1067,6 +1101,7 @@ else:
 
                         scaler_scale = float(self.scaler.get_scale()) if self.scaler is not None else 1.0
                         grad_norm = self._optimizer_step()
+                        mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                         if aux_optimizers and bool(torch.isfinite(grad_norm).item()):
                             for aux_opt in aux_optimizers:
                                 for group in aux_opt.param_groups:
@@ -1079,9 +1114,20 @@ else:
                                             torch.distributed.all_reduce(
                                                 param.grad, op=torch.distributed.ReduceOp.AVG
                                             )
+                                if daro_enabled and aux_opt is self._composer_difficulty_optimizer:
+                                    params = daro_module.weight_params
+                                    if params.grad is None or not torch.isfinite(params.grad).all():
+                                        raise FloatingPointError("DARO weight gradient missing or non-finite")
+                                    weights = daro_module._resolve_weights(params.device, params.dtype).detach().tolist()
+                                    gradients = params.grad.tolist()
+                                    losses = bin_totals.tolist()
+                                    for k in range(1, daro_num_bins):
+                                        mini_batch_metrics[f"daro/weight_{k}"] = weights[k]
+                                        mini_batch_metrics[f"daro/prompts_{k}"] = bin_prompts[k]
+                                        mini_batch_metrics[f"daro/loss_{k}"] = losses[k]
+                                        mini_batch_metrics[f"daro/param_grad_{k}"] = gradients[k]
                                 aux_opt.step()
                                 aux_opt.zero_grad()
-                        mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                         append_to_dict(metrics, mini_batch_metrics)
 
                 self.actor_optimizer.zero_grad()

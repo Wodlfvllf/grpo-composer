@@ -5,7 +5,8 @@ Designed for ephemeral GPU environments (Molab, Colab, spot instances):
   Hugging Face ``safetensors`` + tokenizer to the root of a deterministic HF
   model repo (so the repo is immediately usable with ``from_pretrained`` / vLLM),
   alongside ``training_metrics.csv`` and lightweight ``_composer_resume/``
-  metadata (``data.pt`` dataloader state + ``extra_state`` RNG/LR scheduler),
+  metadata (``data.pt`` dataloader state, ``extra_state`` RNG/LR scheduler,
+  and ``daro.pt`` difficulty weights and auxiliary AdamW state when applicable),
   then deletes local checkpoint shards so container disk never fills up.
 - On startup, queries the deterministic HF repo for ``_composer_resume/resume_meta.json``:
   * If ``completed=True`` (or ``global_steps >= total_training_steps``), restores
@@ -340,6 +341,8 @@ def upload_checkpoint_to_hf(
 
     for extra_pt in actor_dir.glob("extra_state_world_size_*_rank_*.pt"):
         shutil.copy2(extra_pt, resume_dir / extra_pt.name)
+    if (actor_dir / "daro.pt").is_file():
+        shutil.copy2(actor_dir / "daro.pt", resume_dir / "daro.pt")
 
     fsdp_cfg_json = actor_dir / "fsdp_config.json"
     if fsdp_cfg_json.is_file():
@@ -553,6 +556,8 @@ def prepare_hf_resume_before_fit(
         shutil.copy2(resume_src / "data.pt", step_dir / "data.pt")
     for extra_pt in resume_src.glob("extra_state_world_size_*_rank_*.pt"):
         shutil.copy2(extra_pt, actor_dir / extra_pt.name)
+    if (resume_src / "daro.pt").is_file():
+        shutil.copy2(resume_src / "daro.pt", actor_dir / "daro.pt")
     if (resume_src / "fsdp_config.json").is_file():
         shutil.copy2(resume_src / "fsdp_config.json", actor_dir / "fsdp_config.json")
 

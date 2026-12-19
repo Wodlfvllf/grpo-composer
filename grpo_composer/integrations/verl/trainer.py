@@ -1257,7 +1257,21 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             steps_per_epoch = max(1, len(self.train_dataloader))
             start_epoch = 0 if resumed_step <= 0 else (resumed_step - 1) // steps_per_epoch
 
-            for epoch in range(start_epoch, self.config.trainer.total_epochs):
+            epoch_limit = self.config.trainer.total_epochs
+            filtered_daro = (
+                composer_cfg.get("agg_mode") == "difficulty_weighted"
+                and _cfg_get_nested(self.config, ("algorithm", "filter_groups", "enable"), False)
+            )
+            if filtered_daro:
+                # Each update can consume multiple raw batches, including across
+                # epoch boundaries. Reserve enough passes even after a mid-epoch resume.
+                cap = int(self.config.algorithm.filter_groups.max_num_gen_batches)
+                if cap <= 0:
+                    raise ValueError("Filtered DARO requires a positive max_num_gen_batches retry budget")
+                remaining = self.total_training_steps - resumed_step
+                epoch_limit = start_epoch + 1 + (remaining * cap + steps_per_epoch - 1) // steps_per_epoch
+
+            for epoch in range(start_epoch, epoch_limit):
                 for batch_dict in self.train_dataloader:
                     metrics = {}
 
@@ -1755,6 +1769,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                     batch = None
                     num_prompt_in_batch = 0
                     num_gen_batches = 0
+
+            if filtered_daro:
+                raise RuntimeError("DARO exhausted the dataloader before reaching the training step target")
 
         finally:
             # No module globals to restore: we instantiate Tracking directly

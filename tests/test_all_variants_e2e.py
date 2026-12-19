@@ -287,6 +287,76 @@ def test_every_runnable_paper_yaml_e2e(yaml_path: Path, tmp_path: Path) -> None:
     _run_variant_forward_backward(yaml_path.stem, raw_cfg)
 
 
+def test_daro_actor_partition_and_resume(tmp_path: Path, monkeypatch) -> None:
+    from verl import DataProto
+    from grpo_composer.integrations.verl import composer_dp_actor as actors
+    from grpo_composer.integrations.verl.entrypoint import _configure_daro_sampling
+
+    cfg = OmegaConf.load(REPO_ROOT / "configs/papers/daro.yaml")
+    cfg.data = {"train_batch_size": 64}
+    cfg.trainer.update({"total_training_steps": None, "total_epochs": 1})
+    _configure_daro_sampling(cfg, 7473)
+    assert cfg.data.gen_batch_size == 192 and cfg.trainer.total_training_steps == 116
+    monkeypatch.setattr(actors, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    # Two 1/8 groups with opposite signed contributions to the same bin.
+    lengths = torch.tensor([512] + [16] * 7 + [16] + [128] * 7)
+    mask = (torch.arange(512) < lengths[:, None]).float()
+    rewards = torch.zeros_like(mask)
+    rewards[0, 511] = rewards[8, 15] = 1
+    data = DataProto.from_dict(
+        tensors={"token_level_rewards": rewards, "response_mask": mask, "old_log_probs": -2 * mask,
+                 **{key: torch.zeros_like(mask, dtype=torch.long)
+                    for key in ("responses", "input_ids", "attention_mask", "position_ids")}},
+        non_tensors={"uid": np.repeat(["a", "b"], 8)},
+        meta_info={"rollout_n": 8, "temperature": 1.0, "composer_config": dict(cfg.composer)},
+    )
+    composer_compute_advantage(data, "grpo", num_repeat=8, config=cfg.composer)
+
+    def make_actor(micro):
+        actor = object.__new__(actors.ComposerDataParallelPPOActor)
+        actor.config = SimpleNamespace(
+            policy_loss={"loss_mode": "composer"}, use_kl_loss=False, use_dynamic_bsz=False,
+            ppo_epochs=1, ppo_mini_batch_size=16, ppo_micro_batch_size_per_gpu=micro,
+        )
+        actor.actor_module = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            actor.actor_module.weight.fill_(-2)
+        actor.actor_optimizer = torch.optim.SGD(actor.actor_module.parameters(), lr=0.0)
+        actor.scaler = None
+        actor._forward_micro_batch = lambda inputs, **kw: (
+            None, actor.actor_module.weight * inputs["response_mask"], inputs["response_mask"]
+        )
+        actor._optimizer_step = lambda: actor.actor_module.weight.grad.norm()
+        return actor
+
+    try:
+        missing = make_actor(8)
+        missing.stage_daro_state(tmp_path)
+        with pytest.raises(RuntimeError, match="Missing or incompatible DARO"):
+            missing.update_policy(data)
+        split = make_actor(8)
+        split_metrics = split.update_policy(data)
+        whole_metrics = make_actor(16).update_policy(data)
+        for key in ("actor/pg_loss", "actor/grad_norm", "daro/param_grad_1", "daro/loss_1"):
+            assert split_metrics[key] == pytest.approx(whole_metrics[key], abs=1e-6)
+        assert split_metrics["daro/prompts_1"] == [2]
+        assert split_metrics["daro/loss_1"][0] < 0
+        assert split_metrics["daro/param_grad_1"][0] < 0
+        split.save_daro_state(tmp_path)
+        resumed = make_actor(8)
+        resumed.stage_daro_state(tmp_path)
+        resumed.update_policy(data)
+        split.update_policy(data)
+        torch.testing.assert_close(resumed._composer_difficulty_agg_module.weight_params,
+                                   split._composer_difficulty_agg_module.weight_params)
+        torch.testing.assert_close(resumed._composer_difficulty_optimizer.state_dict()["state"],
+                                   split._composer_difficulty_optimizer.state_dict()["state"])
+    finally:
+        set_composer_config({})
+
+
 def test_all_26_molab_hybrids_e2e(tmp_path: Path) -> None:
     from notebooks.grpo_experiments_molab import app
 

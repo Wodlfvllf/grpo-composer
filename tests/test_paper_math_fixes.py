@@ -134,17 +134,14 @@ def test_xrpo_novelty_sharpening_gates_on_full_reward_and_masks_padding() -> Non
     assert adv[0, 2].item() <= (1.0 + 0.5) * base_adv[0, 2].item() + 1e-6
 
 
-def test_daro_learnable_weights_converge_to_positive_equilibrium_on_negative_signed_loss() -> None:
+@pytest.mark.parametrize("signed_loss", [-2.0, 0.0, 2.0])
+def test_daro_joint_signed_objective_and_gradients(signed_loss: float) -> None:
     agg = DifficultyWeightedAggregation(num_bins=4, weight_c=1.0, learnable=True, init_weight=2.0)
-    # Negative signed PPO surrogate loss (common when advantage > 0):
-    loss_per_token = torch.tensor([[-2.0, -2.0], [-2.0, -2.0]])
+    loss_per_token = torch.full((2, 2), signed_loss, requires_grad=True)
     mask = torch.ones_like(loss_per_token)
     mu_id_row = torch.tensor([1, 1])
-    inv_group_tokens_row = torch.tensor([0.25, 0.25])  # |L_1| = |(0.25 * -4) + (0.25 * -4)| = 2.0
+    inv_group_tokens_row = torch.tensor([0.25, 0.25])
 
-    # At |L_1| = 2.0 and C = 1.0, equilibrium is w_1* = C / |L_1| = 0.5.
-    # Since current w_1 = softplus(2.0) ≈ 2.127 > 0.5, d(total)/d(weight_params[1]) MUST be POSITIVE
-    # (pulling w_1 DOWN toward 0.5 instead of exploding to +infinity!).
     total = agg.aggregate(
         loss_per_token,
         mask,
@@ -154,7 +151,10 @@ def test_daro_learnable_weights_converge_to_positive_equilibrium_on_negative_sig
     )
     total.backward()
     assert agg.weight_params is not None and agg.weight_params.grad is not None
-    assert agg.weight_params.grad[1].item() > 0.0
+    w = np.logaddexp(0, 2.0) + agg.epsilon
+    assert total.item() == pytest.approx(w * signed_loss - np.log(w))
+    assert agg.weight_params.grad[1].item() == pytest.approx((signed_loss - 1 / w) / (1 + np.exp(-2)))
+    torch.testing.assert_close(loss_per_token.grad, torch.full_like(loss_per_token, w / 4))
     assert agg.weight_params.grad[0].item() == pytest.approx(0.0)
 
 

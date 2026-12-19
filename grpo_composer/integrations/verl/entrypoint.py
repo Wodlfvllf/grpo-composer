@@ -100,6 +100,30 @@ def composer_needs_reference_policy(config: Any) -> bool:
     return True
 
 
+def _configure_daro_sampling(config: Any, dataset_size: int) -> None:
+    from omegaconf import open_dict
+
+    composer = config.get("composer") or {}
+    multiplier = composer.get("difficulty_generation_multiplier")
+    if composer.get("agg_mode") != "difficulty_weighted" or multiplier is None:
+        return
+    if int(config.actor_rollout_ref.rollout.n) != int(composer.difficulty_bins):
+        raise ValueError("DARO requires difficulty_bins == rollout.n")
+    if not config.algorithm.filter_groups.enable:
+        return
+    train_size = config.data.train_batch_size
+    if dataset_size < train_size:
+        raise ValueError(f"DARO needs at least {train_size} training prompts, got {dataset_size}")
+    with open_dict(config.data):
+        if config.data.get("gen_batch_size") is None:
+            config.data.gen_batch_size = min(dataset_size, train_size * int(multiplier))
+    if not 0 < config.data.gen_batch_size <= dataset_size:
+        raise ValueError("DARO generation batch must be positive and fit the training dataset")
+    # veRL otherwise infers the update budget from the larger generation batch.
+    if config.trainer.total_training_steps is None:
+        config.trainer.total_training_steps = (dataset_size // train_size) * config.trainer.total_epochs
+
+
 class ComposerTaskRunner(TaskRunner):
     """TaskRunner that wires composer subclasses into veRL's launch flow.
 
@@ -225,6 +249,7 @@ class ComposerTaskRunner(TaskRunner):
             is_train=False,
             max_samples=config.data.get("val_max_samples", -1),
         )
+        _configure_daro_sampling(config, len(train_dataset))
         train_sampler = create_rl_sampler(config.data, train_dataset)
 
         trainer = ComposerRayPPOTrainer(

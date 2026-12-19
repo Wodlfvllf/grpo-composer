@@ -1,27 +1,32 @@
 # ──────────────────────────────────────────────────────
-# DARO — Difficulty-Aware Reward Optimization
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# DARO — Difficulty-Aware Reweighting Policy Optimization
+# Paper: https://arxiv.org/abs/2510.09001
 # ──────────────────────────────────────────────────────
 # Key changes from base GRPO:
 #   1. Base GRPO advantage (no custom advantage reweighting)
 #   2. Difficulty-weighted aggregation over μ_q bins
 #   3. No explicit KL regularizer
-#   4. Symmetric clipping (standard)
+#   4. Clip-Higher [0.8, 1.28] and dynamic group filtering
 #
 # Fidelity note:
 #   The DARO math groups prompts by difficulty μ_q and excludes endpoint groups
 #   where μ_q is 0 or 1. The composer actor path computes those bins from uid
 #   groups and token rewards before applying difficulty_weighted aggregation.
 #
-#   This recipe uses rollout.n=4 and difficulty_bins=10 as a compute-scaled
-#   default. If a paper run reports a different group size or binning scheme,
-#   override rollout.n and difficulty_bins here rather than treating the current
-#   values as code-level requirements.
+#   Signed objective: sum_mu (w_mu * L_mu - C * log(w_mu)).
+#   Softplus ensures positive weights without an upper bound.
 
 algorithm:
   adv_estimator: grpo
+  use_kl_in_reward: false
+  filter_groups:
+    enable: true
+    metric: seq_reward
+    max_num_gen_batches: 16
 actor_rollout_ref:
   actor:
+    grad_clip: 0.5
+    use_kl_loss: false
     use_dynamic_bsz: false
     shuffle: false
     ppo_micro_batch_size_per_gpu: 8
@@ -39,6 +44,8 @@ composer:
   regularizer: none
   reg_coef: 0.0
   difficulty_bins: 8
+  difficulty_weight_learnable: true
+  difficulty_generation_multiplier: 3
   difficulty_weight_c: 1.0
   difficulty_weight_lr: 1e-3
 trainer:

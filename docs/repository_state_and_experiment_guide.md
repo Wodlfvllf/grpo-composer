@@ -280,10 +280,11 @@ Legend:
 
 Important mismatches between comments and active knobs:
 
-- `configs/papers/daro.yaml`
-  - comments describe difficulty-weighted aggregation + log-weight regularizer
-  - actual config uses `agg_mode: token_mean`, `regularizer: none`
-  - result: runnable, but not faithful to described DARO behavior
+- `configs/papers/daro.yaml` implements [DARO](https://arxiv.org/abs/2510.09001).
+  - The aggregation jointly minimizes `sum(w_mu * L_mu - log(w_mu))` over active bins. `L_mu` is the signed token mean per bin. Softplus keeps weights positive without clipping; a persistently nonpositive loss has no finite optimum.
+  - Use binary outcomes, eight responses, and intact prompt groups. Generation defaults to 3x the prompt batch; mixed groups refill the batch across dataset passes, with at most 16 generation batches per update. Epochs specify the unfiltered update budget unless an explicit step target overrides it.
+  - `daro/weight_k`, `prompts_k`, `loss_k`, and `param_grad_k` report pre-update weights, prompt counts, signed losses, and raw softplus-parameter gradients for `k` correct responses, averaged over optimizer mini-batches. Absent bins contribute zero loss and count.
+  - Actor checkpoints and HF `_composer_resume/daro.pt` include the auxiliary parameters and their AdamW state. Start fresh for older DARO checkpoints without this file. Lightweight HF sync still omits the main model optimizer.
 
 - `configs/papers/gapo.yaml`
   - comments describe frequency-aware reward objective
