@@ -20,7 +20,7 @@ import json
 import numpy as np
 import torch
 from .reward_ranker import BaseRanker, HeuristicRanker, RRMRanker, ensure_reward_ranks
-from .rewards_registry import _REWARD_TRANSFORMS, _sequence_rewards_from_token
+from .rewards_registry import _REWARD_TRANSFORMS, _build_gdpo_channels, _sequence_rewards_from_token
 from .composer_workers import ComposerActorRolloutRefWorker
 import json
 import os
@@ -381,6 +381,29 @@ def _reward_pipeline_requires_hidden_states(config: Any) -> bool:
     return str(embedding_source).strip().lower() in {"actor_hidden", "hidden_states"}
 
 
+def _gdpo_filter_values(data: Any, config: Any) -> np.ndarray:
+    if _parse_reward_pipeline(config) != ["multi_reward"]:
+        raise ValueError("gdpo_rewards filtering requires the multi_reward pipeline alone")
+    channels = _build_gdpo_channels(data, config)
+    weights = config.get("multi_reward_weights", [1.0] * channels.shape[1])
+    active = torch.as_tensor(weights, device=channels.device) != 0
+    if active.shape != (channels.shape[1],):
+        raise ValueError("GDPO requires one weight for each of correctness and length")
+    if not active.any():
+        raise ValueError("GDPO filtering requires at least one nonzero reward weight")
+    return channels[:, active].detach().cpu().numpy()
+
+
+def _varying_prompt_uids(uids: np.ndarray, values: np.ndarray) -> list[Any]:
+    grouped = defaultdict(list)
+    for uid, value in zip(uids, values, strict=True):
+        grouped[uid].append(value)
+    return [
+        uid for uid, rows in grouped.items()
+        if (len(rows) == 1 and values.ndim == 1) or np.any(np.std(rows, axis=0) > 0)
+    ]
+
+
 def _apply_reward_pipeline(data: Any, config: Any, tokenizer: Any = None) -> Any:
     pipeline = _parse_reward_pipeline(config)
     
@@ -544,6 +567,7 @@ def composer_compute_advantage(
     config: Optional[Any] = None,
     ranker: BaseRanker | None = None,
     tokenizer: Any = None,
+    metrics: dict[str, float] | None = None,
 ):
     if core_algos is None or AdvantageEstimator is None or ray_trainer_module is None:
         raise RuntimeError(
@@ -715,6 +739,11 @@ def composer_compute_advantage(
         "config": config,
     }
     adv_kwargs.update(_collect_adv_optional_kwargs(data))
+    if metrics is not None and adv_estimator == "decoupled_grpo" and "gdpo_raw_length_reward" in data.batch:
+        raw_length = data.batch["gdpo_raw_length_reward"].float()
+        metrics["gdpo/raw_length_reward_mean"] = raw_length.mean().item()
+        metrics["gdpo/length_exceed_ratio"] = (1 - raw_length).mean().item()
+        adv_kwargs["gdpo_metrics"] = metrics
     
     # Optional explicitly passed variables for custom estimators like PVPO
     if "reference_rewards" in data.batch:
@@ -1258,16 +1287,16 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             start_epoch = 0 if resumed_step <= 0 else (resumed_step - 1) // steps_per_epoch
 
             epoch_limit = self.config.trainer.total_epochs
-            filtered_daro = (
+            filtered_budget = _cfg_get_nested(self.config, ("algorithm", "filter_groups", "enable"), False) and (
                 composer_cfg.get("agg_mode") == "difficulty_weighted"
-                and _cfg_get_nested(self.config, ("algorithm", "filter_groups", "enable"), False)
+                or self.config.algorithm.adv_estimator == "decoupled_grpo"
             )
-            if filtered_daro:
+            if filtered_budget:
                 # Each update can consume multiple raw batches, including across
                 # epoch boundaries. Reserve enough passes even after a mid-epoch resume.
                 cap = int(self.config.algorithm.filter_groups.max_num_gen_batches)
                 if cap <= 0:
-                    raise ValueError("Filtered DARO requires a positive max_num_gen_batches retry budget")
+                    raise ValueError("Filtered DARO/GDPO requires a positive max_num_gen_batches retry budget")
                 remaining = self.total_training_steps - resumed_step
                 epoch_limit = start_epoch + 1 + (remaining * cap + steps_per_epoch - 1) // steps_per_epoch
 
@@ -1409,7 +1438,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                         else:  # NOTE: When prompts after filtering is less than train batch size,
                             # we skip to the next generation batch
                             metric_name = filter_metric_name
-                            if metric_name == "seq_final_reward":
+                            if metric_name == "gdpo_rewards":
+                                metric_vals = _gdpo_filter_values(new_batch, composer_cfg)
+                            elif metric_name == "seq_final_reward":
                                 # Turn to numpy for easier filtering
                                 new_batch.non_tensor_batch["seq_final_reward"] = (
                                     new_batch.batch["token_level_rewards"].sum(dim=-1).numpy()
@@ -1421,33 +1452,20 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                             else:
                                 raise ValueError(
                                     f"Unsupported algorithm.filter_groups.metric={metric_name!r}. "
-                                    "Expected one of: seq_reward, seq_final_reward."
+                                    "Expected one of: seq_reward, seq_final_reward, gdpo_rewards."
                                 )
-                            metric_vals = np.asarray(new_batch.non_tensor_batch[metric_name], dtype=float)
+                            if metric_name != "gdpo_rewards":
+                                metric_vals = np.asarray(new_batch.non_tensor_batch[metric_name], dtype=float)
                             if metric_vals.size > 0:
                                 _dapo_debug(
                                     self.config,
-                                    f"metric={metric_name} traj={metric_vals.size} "
+                                    f"metric={metric_name} traj={len(metric_vals)} "
                                     + f"mean={float(metric_vals.mean()):.6f} std={float(metric_vals.std()):.6f} "
                                     + f"min={float(metric_vals.min()):.6f} max={float(metric_vals.max()):.6f}",
                                 )
 
-                            # Collect the sequence reward for each trajectory
-                            prompt_uid2metric_vals = defaultdict(list)
-                            for uid, metric_val in zip(
-                                new_batch.non_tensor_batch["uid"], new_batch.non_tensor_batch[metric_name], strict=True
-                            ):
-                                prompt_uid2metric_vals[uid].append(metric_val)
-
-                            prompt_uid2metric_std = {}
-                            for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
-                                prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
-
-                            kept_prompt_uids = [
-                                uid
-                                for uid, std in prompt_uid2metric_std.items()
-                                if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
-                            ]
+                            uids = new_batch.non_tensor_batch["uid"]
+                            kept_prompt_uids = _varying_prompt_uids(uids, metric_vals)
                             num_prompt_in_batch += len(kept_prompt_uids)
 
                             kept_traj_idxs = []
@@ -1460,7 +1478,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                             batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
                             _dapo_debug(
                                 self.config,
-                                f"kept_prompts={len(kept_prompt_uids)}/{len(prompt_uid2metric_vals)} "
+                                f"kept_prompts={len(kept_prompt_uids)}/{len(set(uids))} "
                                 + f"kept_traj={len(kept_traj_idxs)}/{pre_filter_traj} "
                                 + f"accum_prompt={num_prompt_in_batch}/{prompt_bsz}",
                             )
@@ -1480,7 +1498,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                                     raise ValueError(
                                         f"{num_gen_batches=} >= {max_num_gen_batches=}."
                                         + " Generated too many. Please check if your data are too difficult."
-                                        + " You could also try set max_num_gen_batches=0 to enable endless trials."
+                                        + " Check the reward channels or increase the generation batch budget."
                                     )
                             else:
                                 # Align the batch
@@ -1627,6 +1645,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                                 config=advantage_config,
                                 ranker=ranker,
                                 tokenizer=self.tokenizer,
+                                metrics=metrics,
                             )
 
                         # update critic
@@ -1770,8 +1789,8 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                     num_prompt_in_batch = 0
                     num_gen_batches = 0
 
-            if filtered_daro:
-                raise RuntimeError("DARO exhausted the dataloader before reaching the training step target")
+            if filtered_budget:
+                raise RuntimeError("Filtered training exhausted the dataloader before reaching the step target")
 
         finally:
             # No module globals to restore: we instantiate Tracking directly

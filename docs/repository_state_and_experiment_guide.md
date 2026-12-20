@@ -251,7 +251,11 @@ Legend:
 ### 8.2 Data-dependent (extra fields/signals required)
 
 - `configs/papers/gdpo.yaml`
-  - requires multi-reward tensors for decoupled advantage and/or multi-reward transform
+  - Uses veRL's native GSM8K, MATH or DAPO-Math verifier for binary accuracy. Training adds a length reward conditioned on correctness; validation reports `acc` separately.
+  - `gdpo_rewards` keeps prompts where any nonzero-weight channel varies, including all-correct groups with mixed lengths. This is a Composer adaptation, not NVIDIA's scalar `seq_reward` setting. Each channel is normalized within its prompt before weighted summation and batch normalization over responses.
+  - The paper uses 4,000 tokens. Molab scales this to 65% of the response budget when necessary; override `++composer.gdpo_length_limit` with a positive integer below the response budget to test a different target.
+  - `gdpo/` metrics describe retained training groups. Check `length_exceed_ratio`, `length_only_group_ratio` and `reward_correlation` (omitted for constant channels) to detect a redundant length signal. Channel advantage standard deviations are measured before weighting.
+  - Filtered GDPO cycles over data to reach the update budget, with at most 16 generation batches per update by default. Use a positive `max_num_gen_batches`.
 - `configs/papers/pvpo.yaml`
   - `static_value_grpo` requires reference rewards in batch
 - `configs/papers/stratified_grpo.yaml`

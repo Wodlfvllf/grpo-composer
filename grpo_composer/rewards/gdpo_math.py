@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from grpo_composer.rewards.dra_math import _accuracy_reward
+from verl.utils.reward_score import default_compute_score
 
 
 def compute_score(
@@ -12,8 +12,6 @@ def compute_score(
     solution_str: str,
     ground_truth: Any,
     extra_info: dict[str, Any] | None = None,
-    *,
-    tol: float = 1e-3,
     **_: Any,
 ) -> dict[str, float]:
     """Compute correctness and expose it for GDPO multi-reward construction.
@@ -23,11 +21,17 @@ def compute_score(
     text rather than token counts.
     """
 
-    del data_source, extra_info
-
-    correctness_reward, correctness_binary = _accuracy_reward(solution_str.strip(), ground_truth, tol)
+    source = {"gsm8k": "openai/gsm8k", "math": "lighteval/MATH", "dapo_math_17k": "math_dapo"}.get(
+        data_source, data_source
+    )
+    result = default_compute_score(source, solution_str, str(ground_truth), extra_info=extra_info)
+    # DAPO returns a signed score alongside binary accuracy.
+    correctness = float(result["acc"] if isinstance(result, dict) else result)
+    if correctness not in (0.0, 1.0):
+        raise ValueError(f"GDPO requires binary correctness, got {correctness} for {source}")
     return {
-        "score": float(correctness_reward),
-        "composer_correctness": float(correctness_binary),
-        "gdpo_correctness_reward": float(correctness_reward),
+        "score": correctness,
+        "acc": correctness,
+        "composer_correctness": correctness,
+        "gdpo_correctness_reward": correctness,
     }

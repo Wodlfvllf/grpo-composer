@@ -100,6 +100,19 @@ def composer_needs_reference_policy(config: Any) -> bool:
     return True
 
 
+def _configure_gdpo_length(config: Any) -> None:
+    composer = config.get("composer") or {}
+    if composer.get("multi_reward_source") != "gdpo_math":
+        return
+    budget = int(config.data.max_response_length)
+    limit = int(composer.gdpo_length_limit)
+    if budget < 2 or limit < 1:
+        raise ValueError("GDPO requires a positive length limit and a response budget of at least two tokens")
+    if limit >= budget:
+        composer.gdpo_length_limit = max(1, int(0.65 * budget))
+        print(f"[GDPO] Adjusted length limit {limit} -> {composer.gdpo_length_limit} for response budget {budget}")
+
+
 def _configure_daro_sampling(config: Any, dataset_size: int) -> None:
     from omegaconf import open_dict
 
@@ -177,6 +190,7 @@ class ComposerTaskRunner(TaskRunner):
         import grpo_composer.integrations.verl  # noqa: F401
 
         print(f"ComposerTaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
+        _configure_gdpo_length(config)
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 

@@ -18,21 +18,20 @@
 #   Advantage:   DecoupledAdvantageFunction (GDPO-specific)
 #   Reward:      gdpo_math scorer + multi_reward transform
 #   Clipping:    DAPO-style asymmetric clip for math-reasoning paper setting
-#   Aggregation: Token mean (base GRPO)
-#   KL:          No composer KL regularizer in this compute-scaled recipe
+#   Aggregation: Global token mean within each actor microbatch
+#   KL:          Composer MSE KL, coefficient 0.0005
 
 algorithm:
   adv_estimator: decoupled_grpo
   filter_groups:
     enable: true
-    metric: seq_reward
-    max_num_gen_batches: 8
+    # Keep a prompt if any enabled reward varies across its responses.
+    metric: gdpo_rewards
+    max_num_gen_batches: 16
 
 custom_reward_function:
   path: grpo_composer/rewards/gdpo_math.py
   name: compute_score
-  reward_kwargs:
-    tol: 1e-3
 
 actor_rollout_ref:
   actor:

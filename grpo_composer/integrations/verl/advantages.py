@@ -265,6 +265,7 @@ def compute_decoupled_advantage(
     index: np.ndarray,
     epsilon: float = 1e-6,
     config: Optional[AlgoConfig] = None,
+    gdpo_metrics: dict[str, float] | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_inputs(token_level_rewards, response_mask, index)
@@ -301,6 +302,8 @@ def compute_decoupled_advantage(
         else:
             seq_multi = multi_rewards
 
+        if not seq_multi.is_floating_point():
+            seq_multi = seq_multi.float()
         raw_weights = _config_get(config, "multi_reward_weights", None)
         weights = None
         if raw_weights is not None:
@@ -311,18 +314,32 @@ def compute_decoupled_advantage(
                     f"got shape {tuple(weights.shape)} for K={seq_multi.shape[-1]}"
                 )
 
-        sequence_adv = torch.zeros_like(scores)
+        channel_advantages = torch.empty_like(seq_multi)
+        length_only = 0
         for indices in group_indices.values():
             idx = torch.tensor(indices, device=scores.device, dtype=torch.long)
             group_multi = seq_multi[idx]
+            if len(indices) < 2:
+                raise ValueError("GDPO requires at least two responses per prompt")
             group_means = group_multi.mean(dim=0, keepdim=True)
             group_stds = group_multi.std(dim=0, keepdim=True)
-            normalized = (group_multi - group_means) / (group_stds + epsilon)
-            if weights is not None:
-                group_adv = (normalized * weights).sum(dim=-1)
-            else:
-                group_adv = normalized.sum(dim=-1)
-            sequence_adv[idx] = group_adv
+            channel_advantages[idx] = (group_multi - group_means) / (group_stds + epsilon)
+            if gdpo_metrics is not None:
+                length_only += int((group_stds[0, 0] == 0) & (group_stds[0, 1] > 0))
+
+        if gdpo_metrics is not None:
+            correctness, length = seq_multi.float().unbind(dim=1)
+            gdpo_metrics["gdpo/correctness_reward_mean"] = correctness.mean().item()
+            gdpo_metrics["gdpo/length_reward_mean"] = length.mean().item()
+            gdpo_metrics["gdpo/correctness_adv_std"] = channel_advantages[:, 0].std().item()
+            gdpo_metrics["gdpo/length_adv_std"] = channel_advantages[:, 1].std().item()
+            gdpo_metrics["gdpo/length_only_group_ratio"] = length_only / len(group_indices)
+            if correctness.std() > 0 and length.std() > 0:
+                gdpo_metrics["gdpo/reward_correlation"] = torch.corrcoef(seq_multi.float().T)[0, 1].item()
+
+        if weights is not None:
+            channel_advantages = channel_advantages * weights
+        sequence_adv = channel_advantages.sum(dim=-1).to(scores.dtype)
 
         if bool(_config_get(config, "multi_reward_use_batch_norm", True)):
             batch_mean = sequence_adv.mean()

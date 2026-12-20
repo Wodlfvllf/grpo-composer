@@ -448,6 +448,26 @@ def _apply_posterior_reward_transform(data: Any, config: Any) -> None:
     _write_sequence_rewards_as_token_rewards(data, adjusted)
 
 
+def _build_gdpo_channels(data: Any, config: Any) -> torch.Tensor:
+    mask = data.batch["response_mask"]
+    scores = _sequence_rewards_from_token(data.batch["token_level_rewards"], mask)
+    correctness = _resolve_sequence_correctness(data, scores)
+    lengths = mask.sum(dim=-1).to(dtype=scores.dtype)
+    limit = float(_cfg_get(config, "gdpo_length_limit", _cfg_get(config, "length_limit", 4000)))
+    if not np.isfinite(limit) or limit <= 0:
+        raise ValueError("gdpo_length_limit must be finite and positive")
+    raw_length = (lengths <= limit).to(dtype=scores.dtype)
+    conditioned = bool(_cfg_get(config, "condition_length_on_correctness", True))
+    length = raw_length * correctness if conditioned else raw_length
+    channels = torch.stack([correctness, length], dim=1)
+    _set_batch_tensor(data, "gdpo_correctness_reward", correctness)
+    _set_batch_tensor(data, "gdpo_length_reward", length)
+    _set_batch_tensor(data, "gdpo_raw_length_reward", raw_length)
+    _set_batch_tensor(data, "gdpo_response_length", lengths)
+    _set_batch_tensor(data, "composer_multi_rewards", channels)
+    return channels
+
+
 def _apply_multi_reward_transform(data: Any, config: Any) -> None:
     multi_rewards = _maybe_get(data, "composer_multi_rewards")
     if multi_rewards is None:
@@ -458,21 +478,7 @@ def _apply_multi_reward_transform(data: Any, config: Any) -> None:
     if multi_rewards is None:
         source = str(_cfg_get(config, "multi_reward_source", "")).strip().lower()
         if source in {"math_correctness_length", "gdpo_math"}:
-            token_level_rewards = data.batch["token_level_rewards"]
-            sequence_rewards = _sequence_rewards_from_token(token_level_rewards, response_mask)
-            sequence_correctness = _resolve_sequence_correctness(data, sequence_rewards)
-            response_lengths = response_mask.sum(dim=-1).to(dtype=sequence_rewards.dtype)
-            length_limit = float(_cfg_get(config, "gdpo_length_limit", _cfg_get(config, "length_limit", 4000)))
-            raw_length_reward = (response_lengths <= length_limit).to(dtype=sequence_rewards.dtype)
-            if bool(_cfg_get(config, "condition_length_on_correctness", True)):
-                length_reward = raw_length_reward * sequence_correctness
-            else:
-                length_reward = raw_length_reward
-            multi_rewards = torch.stack([sequence_correctness, length_reward], dim=1)
-            _set_batch_tensor(data, "gdpo_correctness_reward", sequence_correctness)
-            _set_batch_tensor(data, "gdpo_length_reward", length_reward)
-            _set_batch_tensor(data, "gdpo_raw_length_reward", raw_length_reward)
-            _set_batch_tensor(data, "gdpo_response_length", response_lengths)
+            multi_rewards = _build_gdpo_channels(data, config)
         else:
             raise ValueError(
                 "composer.reward_pipeline includes 'multi_reward', but no composer_multi_rewards/multi_rewards "

@@ -705,8 +705,8 @@ def _(Path, resolved_repo_root, yaml):
             "tournament": False,
             "hypothesis": "Combines GDPO decoupled [correctness, conditioned_length] multi-reward normalization with λ-GRPO learnable response-length aggregation.",
             "config": {
-                "algorithm": {"adv_estimator": "decoupled_grpo", **_dapo_filter_block(True)},
-                "custom_reward_function": {"path": "grpo_composer/rewards/gdpo_math.py", "name": "compute_score", "reward_kwargs": {"tol": 1e-3}},
+                "algorithm": {"adv_estimator": "decoupled_grpo", "filter_groups": {"enable": True, "metric": "gdpo_rewards", "max_num_gen_batches": 16}},
+                "custom_reward_function": {"path": "grpo_composer/rewards/gdpo_math.py", "name": "compute_score"},
                 "actor_rollout_ref": {"actor": {"use_dynamic_bsz": False, "shuffle": False, "ppo_micro_batch_size_per_gpu": 8, "policy_loss": {"loss_mode": "composer"}}, "rollout": {"n": 8}},
                 "composer": {"clip_mode": "asymmetric", "clip_ratio": 0.2, "clip_ratio_low": 0.2, "clip_ratio_high": 0.28, "agg_mode": "group_learnable", "regularizer": "kl", "kl_type": "mse", "reg_coef": 0.0005, "lambda_learnable": True, "lambda_init": 0.0, "lambda_r": 0.1111, "lambda_lr": 0.05, "composer_reward_pipeline": ["multi_reward"], "multi_reward_source": "gdpo_math", "multi_reward_weights": [1.0, 1.0], "multi_reward_use_batch_norm": True, "gdpo_length_limit": 2048, "condition_length_on_correctness": True},
                 "trainer": {"balance_batch": False},
@@ -1239,10 +1239,10 @@ def _(
                 _resp_budget = int(max_resp_len_input.value)
                 _cur_lim = int(_comp["gdpo_length_limit"])
                 if _cur_lim >= _resp_budget:
-                    _calibrated_lim = max(256, int(0.65 * _resp_budget))
+                    _calibrated_lim = max(1, int(0.65 * _resp_budget))
                     _comp["gdpo_length_limit"] = _calibrated_lim
                     warnings_list.append(
-                        f"[{_slug}] Auto-calibrated `gdpo_length_limit` from {_cur_lim} -> {_calibrated_lim} (< max_response_length={_resp_budget}) so GDPO's conditioned length reward stays informative."
+                        f"[{_slug}] Scaled `gdpo_length_limit` from {_cur_lim} to {_calibrated_lim} tokens. Check `gdpo/length_exceed_ratio` and `gdpo/length_only_group_ratio` for length signal."
                     )
 
             # Wire automatic Hugging Face Hub checkpoint sync & resume settings into composer:
