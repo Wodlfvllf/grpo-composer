@@ -20,7 +20,8 @@ import json
 import numpy as np
 import torch
 from .reward_ranker import BaseRanker, HeuristicRanker, RRMRanker, ensure_reward_ranks
-from .rewards_registry import _REWARD_TRANSFORMS, _build_gdpo_channels, _sequence_rewards_from_token
+from .advantages import lead_advantage_function
+from .rewards_registry import _REWARD_TRANSFORMS, _build_gdpo_channels, _build_lead_rewards, _sequence_rewards_from_token
 from .composer_workers import ComposerActorRolloutRefWorker
 import json
 import os
@@ -394,13 +395,52 @@ def _gdpo_filter_values(data: Any, config: Any) -> np.ndarray:
     return channels[:, active].detach().cpu().numpy()
 
 
+def _lead_filter_values(data: Any, config: Any, rollout_n: int) -> tuple[np.ndarray, torch.Tensor]:
+    if _parse_reward_pipeline(config) != ["length_dependent"]:
+        raise ValueError("lead_rewards filtering requires the length_dependent pipeline alone")
+    groups = _get_uid_groups(data, data.batch["response_mask"].shape[0])
+    if rollout_n < 2 or any(len(rows) != rollout_n for rows in groups.values()):
+        raise ValueError("LEAD filtering requires complete groups of at least two responses")
+    rewards = _build_lead_rewards(data, config)
+    data.batch["lead_rewards"] = rewards
+    # Keep only scalar diagnostics from discarded rows, not the rollout tensors.
+    lengths = data.batch["response_mask"].sum(dim=-1)
+    indices = torch.tensor(list(groups.values()), device=rewards.device)
+    stats = torch.stack((rewards, lengths), dim=-1)[indices]
+    return rewards.detach().cpu().numpy(), stats
+
+
+def _lead_metrics(batches: list[torch.Tensor], config: Any) -> dict[str, float]:
+    rewards, lengths = torch.cat(batches).unbind(dim=-1)
+    correct = rewards > 0
+    rates = correct.float().mean(dim=1)
+    constant = rewards.amin(dim=1) == rewards.amax(dim=1)
+    positive, negative = lead_advantage_function(config).difficulty_weights(rates)
+    metrics = {
+        "lead/pass_rate_mean": rates.mean().item(),
+        "lead/positive_weight_mean": positive.mean().item(),
+        "lead/negative_weight_mean": negative.mean().item(),
+        "lead/all_correct_group_ratio": (rates == 1).float().mean().item(),
+        "lead/all_wrong_group_ratio": (rates == 0).float().mean().item(),
+        "lead/length_only_group_ratio": ((rates == 1) & ~constant).float().mean().item(),
+        "lead/zero_variance_group_ratio": constant.float().mean().item(),
+    }
+    if correct.any():
+        metrics["lead/correct_length_mean"] = lengths[correct].mean().item()
+        metrics["lead/length_reward_mean"] = rewards[correct].mean().item()
+        metrics["lead/length_reward_std"] = rewards[correct].std(unbiased=False).item()
+    if (~correct).any():
+        metrics["lead/incorrect_length_mean"] = lengths[~correct].mean().item()
+    return metrics
+
+
 def _varying_prompt_uids(uids: np.ndarray, values: np.ndarray) -> list[Any]:
     grouped = defaultdict(list)
     for uid, value in zip(uids, values, strict=True):
         grouped[uid].append(value)
     return [
         uid for uid, rows in grouped.items()
-        if (len(rows) == 1 and values.ndim == 1) or np.any(np.std(rows, axis=0) > 0)
+        if (len(rows) == 1 and values.ndim == 1) or np.any(np.asarray(rows) != rows[0])
     ]
 
 
@@ -1282,6 +1322,7 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             batch = None
             num_prompt_in_batch = 0
             num_gen_batches = 0
+            lead_batches: list[torch.Tensor] = []
 
             steps_per_epoch = max(1, len(self.train_dataloader))
             start_epoch = 0 if resumed_step <= 0 else (resumed_step - 1) // steps_per_epoch
@@ -1290,13 +1331,14 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
             filtered_budget = _cfg_get_nested(self.config, ("algorithm", "filter_groups", "enable"), False) and (
                 composer_cfg.get("agg_mode") == "difficulty_weighted"
                 or self.config.algorithm.adv_estimator == "decoupled_grpo"
+                or self.config.algorithm.filter_groups.get("metric") == "lead_rewards"
             )
             if filtered_budget:
                 # Each update can consume multiple raw batches, including across
                 # epoch boundaries. Reserve enough passes even after a mid-epoch resume.
                 cap = int(self.config.algorithm.filter_groups.max_num_gen_batches)
                 if cap <= 0:
-                    raise ValueError("Filtered DARO/GDPO requires a positive max_num_gen_batches retry budget")
+                    raise ValueError("Filtered DARO/GDPO/LEAD requires a positive max_num_gen_batches retry budget")
                 remaining = self.total_training_steps - resumed_step
                 epoch_limit = start_epoch + 1 + (remaining * cap + steps_per_epoch - 1) // steps_per_epoch
 
@@ -1440,6 +1482,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                             metric_name = filter_metric_name
                             if metric_name == "gdpo_rewards":
                                 metric_vals = _gdpo_filter_values(new_batch, composer_cfg)
+                            elif metric_name == "lead_rewards":
+                                metric_vals, lead_stats = _lead_filter_values(new_batch, composer_cfg, rollout_n)
+                                lead_batches.append(lead_stats)
                             elif metric_name == "seq_final_reward":
                                 # Turn to numpy for easier filtering
                                 new_batch.non_tensor_batch["seq_final_reward"] = (
@@ -1452,9 +1497,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                             else:
                                 raise ValueError(
                                     f"Unsupported algorithm.filter_groups.metric={metric_name!r}. "
-                                    "Expected one of: seq_reward, seq_final_reward, gdpo_rewards."
+                                    "Expected one of: seq_reward, seq_final_reward, gdpo_rewards, lead_rewards."
                                 )
-                            if metric_name != "gdpo_rewards":
+                            if metric_name in {"seq_reward", "seq_final_reward"}:
                                 metric_vals = np.asarray(new_batch.non_tensor_batch[metric_name], dtype=float)
                             if metric_vals.size > 0:
                                 _dapo_debug(
@@ -1738,6 +1783,9 @@ class ComposerRayPPOTrainer(RayPPOTrainer):
                     n_gpus = self.resource_pool_manager.get_n_gpus()
                     metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
                     metrics["train/num_gen_batches"] = num_gen_batches
+                    if lead_batches:
+                        metrics.update(_lead_metrics(lead_batches, composer_cfg))
+                        lead_batches.clear()
                     _dapo_debug(
                         self.config,
                         f"step_complete step={self.global_steps} train/num_gen_batches={num_gen_batches}",

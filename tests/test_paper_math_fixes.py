@@ -207,6 +207,18 @@ def test_info_grpo_regularizer_uses_categorical_entropy_with_gradients() -> None
     assert entropy_aug.grad is not None and torch.all(entropy_aug.grad > 0.0)
 
 
+def test_grpo_lead_sample_std_and_independent_batched_lengths():
+    from grpo_composer.core.rewards.length_dependent import LengthDependentRewardCalculator
+
+    calc = LengthDependentRewardCalculator()
+    groups = [[[1], [1, 2, 3], [0] * 50], [[1] * 9, [1] * 9, [1] * 9]]
+    labels = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    z = 1 / (np.sqrt(2) + 1e-6)
+    expected = torch.tensor([[np.exp(0.05 * z), np.exp(-0.05 * z), -1], [1, 1, 1]], dtype=torch.float32)
+    torch.testing.assert_close(calc.compute_rewards(groups, labels), expected)
+    torch.testing.assert_close(calc.compute_rewards(groups[0] + groups[1], labels), expected)
+
+
 def test_grpo_lead_length_reward_groups_by_uid_and_rank_grpo_preserves_correctness() -> None:
     pytest.importorskip("verl")
     from grpo_composer.integrations.verl.advantages import compute_rank_enhanced_advantage

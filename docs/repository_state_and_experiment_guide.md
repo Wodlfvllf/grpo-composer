@@ -244,7 +244,11 @@ Legend:
 - `configs/papers/tr_grpo.yaml`
 - `configs/papers/xrpo.yaml`
 - `configs/papers/amir_grpo.yaml`
-- `configs/papers/grpo_lead.yaml` (uses built length-dependent reward transform)
+- `configs/papers/grpo_lead.yaml` ([GRPO-LEAD](https://arxiv.org/abs/2504.09696), stage 1)
+  - Uses the dataset verifier for validation and shapes training rewards only. Correct responses get `exp(-0.05 * z)` using the sample standard deviation of correct lengths within each prompt (`epsilon=1e-6`); one correct or tied correct lengths give `+1`. Wrong responses get `-1`. The scalar is stored once on the last valid response token.
+  - `lead_rewards` rejects groups with identical shaped rewards, not all groups with identical correctness. Mixed and length-varying all-correct groups are kept. Composer refills to the configured prompt count across dataset passes (up to 16 generation batches per update). One epoch specifies the unfiltered update budget unless an explicit step limit overrides it.
+  - This uses the paper's per-response loss and ungated length reward, not the [authors' stage-1 code](https://github.com/aeroplanepaper/GRPO-LEAD/tree/b3ec6595bd675b89796be818a2f6f2e36484b660) which uses a masked token mean, skips shaping if the three shortest responses average at most 4,000 tokens, and rejects without refilling. Composer keeps the local rollout and evaluation defaults; no stage-2 repetition penalty is applied.
+  - `lead/` metrics cover all generated candidates, including rejected and surplus groups. Length reward statistics cover correct responses only. Positive and negative weights are the two logistic factors averaged over prompts. `length_only_group_ratio` measures all-correct groups with varying rewards. Conditional means are omitted when the corresponding subset is empty.
 - `configs/papers/rank_grpo.yaml` (if `old_log_probs` are present, as expected)
 - `configs/papers/rewarding_unlikely.yaml` (same note on `old_log_probs`)
 

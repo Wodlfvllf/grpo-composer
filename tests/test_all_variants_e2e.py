@@ -32,8 +32,11 @@ from grpo_composer.integrations.verl.loss_context import (
 )
 from grpo_composer.integrations.verl.losses import compute_composer_loss
 from grpo_composer.integrations.verl.trainer import (
+    _lead_filter_values,
+    _lead_metrics,
     _parse_reward_pipeline,
     _reward_pipeline_requires_hidden_states,
+    _varying_prompt_uids,
     composer_compute_advantage,
 )
 from grpo_composer.integrations.verl.utils import _compute_tr_token_weights
@@ -287,9 +290,96 @@ def test_every_runnable_paper_yaml_e2e(yaml_path: Path, tmp_path: Path) -> None:
     _run_variant_forward_backward(yaml_path.stem, raw_cfg)
 
 
-def test_daro_actor_partition_and_resume(tmp_path: Path, monkeypatch) -> None:
-    from verl import DataProto
+@pytest.fixture
+def make_cpu_actor(monkeypatch):
     from grpo_composer.integrations.verl import composer_dp_actor as actors
+
+    monkeypatch.setattr(actors, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def make_actor(micro, mini=16):
+        actor = object.__new__(actors.ComposerDataParallelPPOActor)
+        actor.config = SimpleNamespace(
+            policy_loss={"loss_mode": "composer"}, use_kl_loss=False, use_dynamic_bsz=False,
+            ppo_epochs=1, ppo_mini_batch_size=mini, ppo_micro_batch_size_per_gpu=micro,
+        )
+        actor.actor_module = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            actor.actor_module.weight.fill_(-2)
+        actor.actor_optimizer = torch.optim.SGD(actor.actor_module.parameters(), lr=0.0)
+        actor.scaler = None
+        actor._forward_micro_batch = lambda inputs, **kw: (
+            None, actor.actor_module.weight * inputs["response_mask"], inputs["response_mask"]
+        )
+        actor._optimizer_step = lambda: actor.actor_module.weight.grad.norm()
+        return actor
+
+    yield make_actor
+    set_composer_config({})
+
+
+def test_grpo_lead_all_wrong_has_exact_zero_actor_gradient(make_cpu_actor):
+    from verl import DataProto
+
+    cfg = OmegaConf.load(REPO_ROOT / "configs/papers/grpo_lead.yaml")
+    mask = (torch.arange(1024) < torch.arange(100, 451, 50)[:, None]).long()
+    data = DataProto.from_dict(
+        tensors={"token_level_rewards": torch.zeros_like(mask, dtype=torch.float32),
+                 "response_mask": mask, "old_log_probs": -2.0 * mask,
+                 **{key: torch.zeros_like(mask)
+                    for key in ("responses", "input_ids", "attention_mask", "position_ids")}},
+        non_tensors={"uid": np.repeat(["wrong"], 8)},
+        meta_info={"rollout_n": 8, "temperature": 1.0, "composer_config": dict(cfg.composer)},
+    )
+    composer_compute_advantage(data, cfg.algorithm.adv_estimator, num_repeat=8, config=cfg.composer)
+    assert torch.all(data.batch["token_level_rewards"].sum(-1) == -1)
+    assert torch.count_nonzero(data.batch["advantages"]) == 0
+    metrics = make_cpu_actor(8, mini=8).update_policy(data)
+    assert metrics["actor/pg_loss"] == 0.0
+    assert metrics["actor/grad_norm"] == [0.0]
+
+
+def test_grpo_lead_refill_preserves_length_only_groups_and_raw_scores():
+    from verl import DataProto
+
+    cfg = OmegaConf.load(REPO_ROOT / "configs/papers/grpo_lead.yaml")
+    lengths = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8] * 3 + [4] * 8)
+    mask = torch.arange(8) < lengths[:, None]
+    scores = torch.zeros_like(mask, dtype=torch.float32)
+    correct = torch.tensor([0] * 8 + [1] * 8 + [1] + [0] * 7 + [1] * 8).bool()
+    scores[correct, lengths[correct] - 1] = 1
+    data = DataProto.from_dict(
+        tensors={"response_mask": mask, "token_level_scores": scores, "token_level_rewards": scores},
+        non_tensors={"uid": np.repeat(["wrong", "length", "mixed", "equal"], 8)},
+    )
+    parts, stats = [], []
+    for raw in (data[:16], data[16:]):
+        ids = raw.non_tensor_batch["uid"]
+        values, diagnostics = _lead_filter_values(raw, cfg.composer, 8)
+        stats.append(diagnostics)
+        keep = _varying_prompt_uids(ids, values)
+        parts.append(raw[np.flatnonzero(np.isin(ids, keep)).tolist()])
+    kept = DataProto.concat(parts)
+    assert kept.non_tensor_batch["uid"].tolist() == ["length"] * 8 + ["mixed"] * 8
+    composer_compute_advantage(kept, cfg.algorithm.adv_estimator, num_repeat=8, config=cfg.composer)
+    assert kept.batch["token_level_scores"].sum(-1).tolist() == [1] * 9 + [0] * 7
+    shaped = kept.batch["token_level_rewards"]
+    assert torch.all(shaped.sum(-1) == kept.batch["lead_rewards"])
+    assert torch.all(shaped[~kept.batch["response_mask"]] == 0)
+    assert shaped.sum(-1)[8:].tolist() == [1] + [-1] * 7
+    advantages = kept.batch["advantages"][:, 0]
+    assert advantages[0] > 0 > advantages[7]
+    assert advantages[8].item() == pytest.approx(3.70706, abs=1e-5)
+    assert advantages[9].item() == pytest.approx(-0.228031, abs=1e-5)
+    metrics = _lead_metrics(stats, cfg.composer)
+    assert metrics["lead/zero_variance_group_ratio"] == 0.5
+    assert metrics["lead/length_only_group_ratio"] == 0.25
+    assert metrics["lead/all_wrong_group_ratio"] == 0.25
+    assert metrics["lead/pass_rate_mean"] == 17 / 32
+
+
+def test_daro_actor_partition_and_resume(tmp_path: Path, make_cpu_actor) -> None:
+    from verl import DataProto
     from grpo_composer.integrations.verl.entrypoint import _configure_daro_sampling
 
     cfg = OmegaConf.load(REPO_ROOT / "configs/papers/daro.yaml")
@@ -297,8 +387,6 @@ def test_daro_actor_partition_and_resume(tmp_path: Path, monkeypatch) -> None:
     cfg.trainer.update({"total_training_steps": None, "total_epochs": 1})
     _configure_daro_sampling(cfg, 7473)
     assert cfg.data.gen_batch_size == 192 and cfg.trainer.total_training_steps == 116
-    monkeypatch.setattr(actors, "get_device_id", lambda: "cpu")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     # Two 1/8 groups with opposite signed contributions to the same bin.
     lengths = torch.tensor([512] + [16] * 7 + [16] + [128] * 7)
@@ -313,24 +401,7 @@ def test_daro_actor_partition_and_resume(tmp_path: Path, monkeypatch) -> None:
         meta_info={"rollout_n": 8, "temperature": 1.0, "composer_config": dict(cfg.composer)},
     )
     composer_compute_advantage(data, "grpo", num_repeat=8, config=cfg.composer)
-
-    def make_actor(micro):
-        actor = object.__new__(actors.ComposerDataParallelPPOActor)
-        actor.config = SimpleNamespace(
-            policy_loss={"loss_mode": "composer"}, use_kl_loss=False, use_dynamic_bsz=False,
-            ppo_epochs=1, ppo_mini_batch_size=16, ppo_micro_batch_size_per_gpu=micro,
-        )
-        actor.actor_module = torch.nn.Linear(1, 1, bias=False)
-        with torch.no_grad():
-            actor.actor_module.weight.fill_(-2)
-        actor.actor_optimizer = torch.optim.SGD(actor.actor_module.parameters(), lr=0.0)
-        actor.scaler = None
-        actor._forward_micro_batch = lambda inputs, **kw: (
-            None, actor.actor_module.weight * inputs["response_mask"], inputs["response_mask"]
-        )
-        actor._optimizer_step = lambda: actor.actor_module.weight.grad.norm()
-        return actor
-
+    make_actor = make_cpu_actor
     try:
         missing = make_actor(8)
         missing.stage_daro_state(tmp_path)

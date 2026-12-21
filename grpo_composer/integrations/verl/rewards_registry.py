@@ -516,7 +516,7 @@ def _apply_multi_reward_transform(data: Any, config: Any) -> None:
     _write_sequence_rewards_as_token_rewards(data, sequence_rewards)
 
 
-def _apply_length_dependent_reward_transform(data: Any, config: Any) -> None:
+def _build_lead_rewards(data: Any, config: Any) -> torch.Tensor:
     token_level_rewards = data.batch["token_level_rewards"]
     response_mask = data.batch["response_mask"]
 
@@ -525,20 +525,31 @@ def _apply_length_dependent_reward_transform(data: Any, config: Any) -> None:
     alpha = float(_cfg_get(config, "length_reward_alpha", _cfg_get(config, "length_alpha", 0.05)))
     calculator = LengthDependentRewardCalculator(alpha=alpha)
 
-    lengths = response_mask.sum(dim=-1).long().tolist()
-    labels = sequence_correctness.long().cpu()
+    lengths = response_mask.sum(dim=-1)
+    if (lengths == 0).any():
+        raise ValueError("LEAD requires a valid response token for each outcome reward")
     adjusted = torch.zeros_like(sequence_rewards, dtype=torch.float32)
 
     # GRPO-LEAD Eq. (3): standardize correct response lengths within each prompt group q.
     groups = _get_uid_groups(data, sequence_rewards.shape[0])
     for indices in groups.values():
-        grp_responses = [list(range(max(1, int(lengths[i])))) for i in indices]
-        grp_labels = labels[indices]
-        grp_adjusted = calculator.compute_rewards(responses=grp_responses, labels=grp_labels)
-        idx = torch.tensor(indices, device=sequence_rewards.device, dtype=torch.long)
-        adjusted[idx] = grp_adjusted.to(device=sequence_rewards.device, dtype=torch.float32)
+        adjusted[indices] = calculator.compute_from_lengths(lengths[indices], sequence_correctness[indices])
+    return adjusted
 
-    _write_sequence_rewards_as_token_rewards(data, adjusted.to(dtype=sequence_rewards.dtype))
+
+def _apply_length_dependent_reward_transform(data: Any, config: Any) -> None:
+    adjusted = data.batch.get("lead_rewards")
+    if adjusted is None:
+        adjusted = _build_lead_rewards(data, config)
+    # Store each outcome once. Dividing -1 across tokens and summing it back
+    # introduces length-dependent rounding errors before group normalization.
+    mask = data.batch["response_mask"].bool()
+    positions = torch.arange(mask.size(1), device=mask.device)
+    last = (mask * positions).amax(dim=-1, keepdim=True)
+    token_rewards = adjusted.new_zeros(mask.shape)
+    token_rewards.scatter_(1, last, adjusted.unsqueeze(-1))
+    _set_batch_tensor(data, "token_level_rewards", token_rewards)
+    _set_batch_tensor(data, "composer_sequence_rewards", adjusted)
 
 
 def _apply_diversity_adjusted_reward_transform(data: Any, config: Any, *, tokenizer: Any | None = None) -> None:

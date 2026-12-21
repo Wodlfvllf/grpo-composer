@@ -11,7 +11,7 @@ Formula:
 
 Where:
     - μ: Mean length of CORRECT responses only
-    - σ: Standard deviation of CORRECT response lengths
+    - σ: Sample standard deviation of CORRECT response lengths per prompt
     - z_i: Standardized length deviation
     - α: Length penalty strength (paper uses α=0.05)
     - ε: Numerical stability constant
@@ -26,13 +26,10 @@ Input:
     responses: List of token sequences (List[List[int]])
     labels: Binary correctness labels (1=correct, 0=incorrect)
 Output: 
-    torch.Tensor of shape (num_completions,)
+    torch.Tensor matching labels: (G,) or (B, G)
 """
 
 import torch
-import numpy as np
-from typing import List, Union
-from .base import RewardCalculator
 
 
 class LengthDependentRewardCalculator:
@@ -44,7 +41,7 @@ class LengthDependentRewardCalculator:
     
     Args:
         alpha: Length penalty strength (default: 0.05 from paper)
-        epsilon: Numerical stability constant (default: 1e-8)
+        epsilon: Numerical stability constant (default: 1e-6)
         incorrect_penalty: Reward for incorrect responses (default: -1.0)
     
     Example:
@@ -58,89 +55,43 @@ class LengthDependentRewardCalculator:
     def __init__(
         self,
         alpha: float = 0.05,
-        epsilon: float = 1e-8,
+        epsilon: float = 1e-6,
         incorrect_penalty: float = -1.0
     ) -> None:
         self.alpha = alpha
         self.epsilon = epsilon
         self.incorrect_penalty = incorrect_penalty
 
-    def _get_length(self, response: List[int]) -> int:
-        """Get token length of a response."""
-        return len(response)
-    
-    def _compute_length_stats(
-        self, 
-        responses: List[List[int]], 
-        labels: torch.Tensor
-    ) -> tuple:
-        """
-        Compute mean and std of CORRECT response lengths.
-        
-        Args:
-            responses: List of token sequences
-            labels: (N,) binary correctness labels
-            
-        Returns:
-            (mean_length, std_length)
-        """
-        correct_lengths = [
-            self._get_length(resp) 
-            for resp, label in zip(responses, labels.tolist()) 
-            if label == 1
-        ]
-        if len(correct_lengths) == 0:
-            return 0.0, 1.0  # Fallback if no correct responses
-            
-        mean_length = np.mean(correct_lengths)
-        std_length = np.std(correct_lengths)
-        return mean_length, std_length
+    def compute_from_lengths(self, lengths: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """Standardize over correct siblings only, along the last (rollout) axis."""
+        if labels.ndim not in (1, 2) or lengths.shape != labels.shape:
+            raise ValueError("LEAD lengths and labels must have matching [G] or [B, G] shapes")
+        correct = labels == 1
+        lengths = lengths.to(device=labels.device, dtype=torch.float32)
+        count = correct.sum(dim=-1, keepdim=True)
+        mean = (lengths * correct).sum(dim=-1, keepdim=True) / count.clamp_min(1)
+        centered = (lengths - mean) * correct
+        # A single correct answer has zero deviation and receives exactly 1.
+        variance = centered.square().sum(dim=-1, keepdim=True) / (count - 1).clamp_min(1)
+        z = centered / (variance.sqrt() + self.epsilon)
+        return torch.where(correct, torch.exp(-self.alpha * z), self.incorrect_penalty)
 
     def compute_rewards(
-        self, 
-        responses: List[List[int]], 
-        labels: torch.Tensor
+        self, responses: list[list[int]] | list[list[list[int]]], labels: torch.Tensor
     ) -> torch.Tensor:
-        """
-        Compute length-dependent rewards.
-        
-        Args:
-            responses: List of token sequences (each is List[int])
-            labels: (N,) or (B, G) binary correctness labels (1=correct, 0=incorrect)
-        
-        Returns:
-            torch.Tensor of same shape as labels
-        """
-        # Handle batched input (B, G)
-        if labels.dim() == 2:
-            B, G = labels.shape
-            flat_labels = labels.view(-1)
-            # Flatten responses if nested
-            if isinstance(responses[0][0], list):
-                flat_responses = [r for batch in responses for r in batch]
-            else:
-                flat_responses = responses
-            flat_rewards = self._compute_single(flat_responses, flat_labels)
-            return flat_rewards.view(B, G)
-        
-        return self._compute_single(responses, labels)
-    
-    def _compute_single(
-        self, 
-        responses: List[List[int]], 
-        labels: torch.Tensor
-    ) -> torch.Tensor:
-        """Compute rewards for flat list of responses."""
-        mean_length, std_length = self._compute_length_stats(responses, labels)
-        
-        rewards = []
-        for response, label in zip(responses, labels.tolist()):
-            if label == 1:
-                length = self._get_length(response)
-                z = (length - mean_length) / (std_length + self.epsilon)
-                reward = float(np.exp(-self.alpha * z))
-            else:
-                reward = self.incorrect_penalty
-            rewards.append(reward)
-        
-        return torch.tensor(rewards, dtype=torch.float32)
+        """Accept flat token sequences or one list of sequences per prompt."""
+        if labels.ndim == 2 and any(row and isinstance(row[0], list) for row in responses):
+            if len(responses) != labels.shape[0] or any(len(row) != labels.shape[1] for row in responses):
+                raise ValueError("LEAD response groups must match the [B, G] labels")
+            sizes = []
+            for row in responses:
+                for seq in row:
+                    if not isinstance(seq, list):
+                        raise ValueError("LEAD cannot mix flat and nested response groups")
+                    sizes.append(len(seq))
+        else:
+            sizes = [len(seq) for seq in responses]
+        if len(sizes) != labels.numel():
+            raise ValueError("LEAD requires one label per response")
+        lengths = torch.tensor(sizes, device=labels.device).reshape_as(labels)
+        return self.compute_from_lengths(lengths, labels)

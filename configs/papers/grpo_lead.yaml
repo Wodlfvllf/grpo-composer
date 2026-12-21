@@ -1,6 +1,6 @@
 # ──────────────────────────────────────────────────────
 # GRPO-LEAD — Difficulty-Aware RL for Math Reasoning
-# Paper: https://arxiv.org/abs/2503.xxxxx
+# Paper: https://arxiv.org/abs/2504.09696
 # ──────────────────────────────────────────────────────
 # 3 key innovations over base GRPO:
 #   1. Length-dependent accuracy reward: exp(-α*z) for correct, -1 for wrong
@@ -11,22 +11,30 @@
 #      A'_i = Ã_i * w(ρ_q)     if Ã_i > 0  (boost correct on hard problems)
 #           = Ã_i * w(1-ρ_q)   if Ã_i ≤ 0  (penalize wrong on easy problems)
 #
-# Paper removes KL penalty (found to suppress exploration)
+# Stage 1: use the paper's ungated length reward and per-response loss.
+# Refill rejected groups to maintain fixed veRL mini-batches.
 
 algorithm:
   adv_estimator: difficulty_aware_grpo
+  use_kl_in_reward: false
+  filter_groups:
+    enable: true
+    metric: lead_rewards
+    max_num_gen_batches: 16
 actor_rollout_ref:
   actor:
+    use_kl_loss: false
     policy_loss:
       loss_mode: composer
   rollout:
-    n: 4
+    n: 8
 composer:
   clip_ratio: 0.2
   clip_mode: symmetric
   agg_mode: token_mean
   regularizer: none
   reg_coef: 0.0
+  length_reward_alpha: 0.05
   difficulty_A: 0.4
   difficulty_B: 1.5
   difficulty_k: 10.0

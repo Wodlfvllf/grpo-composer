@@ -57,6 +57,9 @@ class DifficultyAwareAdvantageFunction(AdvantageFunction):
         """
         return self.A + (self.B - self.A) / (1 + torch.exp(self.k * (rho - self.rho_0)))
 
+    def difficulty_weights(self, pass_rates: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._logistic_weight(pass_rates), self._logistic_weight(1.0 - pass_rates)
+
     def compute_advantages(self, rewards: torch.Tensor) -> torch.Tensor:
         """
         Compute difficulty-aware advantages.
@@ -81,11 +84,12 @@ class DifficultyAwareAdvantageFunction(AdvantageFunction):
 
         # Logistic weights — ASYMMETRIC per paper Eq. 9
         # w(ρ) for positive advantages (boost rare correct on hard problems)
-        w_pos = self._logistic_weight(difficulty_proxy).unsqueeze(-1)     # (B, 1)
-        # w(1 - ρ) for negative advantages (penalize incorrect on easy problems)
-        w_neg = self._logistic_weight(1.0 - difficulty_proxy).unsqueeze(-1)  # (B, 1)
+        w_pos, w_neg = self.difficulty_weights(difficulty_proxy.unsqueeze(-1))
 
         # Base advantage: standard group normalization
+        if rewards.shape[-1] == 1:
+            return torch.zeros_like(rewards)
+        constant = rewards.amin(dim=-1, keepdim=True) == rewards.amax(dim=-1, keepdim=True)
         mean = rewards.mean(dim=-1, keepdim=True)
         std = rewards.std(dim=-1, keepdim=True) + self.epsilon
         base_advantage = (rewards - mean) / std  # (B, G)
@@ -99,4 +103,4 @@ class DifficultyAwareAdvantageFunction(AdvantageFunction):
             base_advantage * w_neg     # w(1-ρ) — high for easy problems
         )
 
-        return difficulty_aware_advantage
+        return difficulty_aware_advantage.masked_fill(constant, 0.0)

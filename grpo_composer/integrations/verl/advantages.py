@@ -171,6 +171,17 @@ def compute_rank_enhanced_advantage(
             sequence_adv[idx] = group_adv.squeeze(0)
     return _broadcast_sequence_advantages(sequence_adv, response_mask)
 
+
+def lead_advantage_function(config: Any, epsilon: float = 1e-6) -> DifficultyAwareAdvantageFunction:
+    return DifficultyAwareAdvantageFunction(
+        A=_config_get(config, "difficulty_A", 0.4),
+        B=_config_get(config, "difficulty_B", 1.5),
+        k=_config_get(config, "difficulty_k", 10.0),
+        rho_0=_config_get(config, "difficulty_rho_0", 0.75),
+        epsilon=epsilon,
+    )
+
+
 @register_adv_est("difficulty_aware_grpo")
 def compute_difficulty_aware_advantage(
     token_level_rewards: torch.Tensor,
@@ -184,12 +195,7 @@ def compute_difficulty_aware_advantage(
     scores = _sequence_scores(token_level_rewards, response_mask)
     group_indices = _collect_group_indices(index, scores.shape[0])
 
-    A = _config_get(config, "difficulty_A", 0.2)
-    B_param = _config_get(config, "difficulty_B", 1.0)
-    k = _config_get(config, "difficulty_k", 10.0)
-    rho_0 = _config_get(config, "difficulty_rho_0", 0.5)
-
-    fn = DifficultyAwareAdvantageFunction(A=A, B=B_param, k=k, rho_0=rho_0, epsilon=epsilon)
+    fn = lead_advantage_function(config, epsilon)
     with torch.no_grad():
         sequence_adv = _compute_groupwise(scores, group_indices, fn.compute_advantages)
     return _broadcast_sequence_advantages(sequence_adv, response_mask)
