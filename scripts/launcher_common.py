@@ -1,6 +1,6 @@
-"""Shared launcher utilities for local and Modal training entrypoints.
+"""Shared launcher utilities for local, Modal, and Molab training entrypoints.
 
-These helpers are intentionally pure or near-pure to make behavior easy to test.
+Molab builds overrides in the notebook kernel, outside the Hydra training environment.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from hydra.core.override_parser.types import Quote, QuotedString
 
 _SCIENTIFIC_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+$")
 _INTEGER_RE = re.compile(r"^-?\d+$")
@@ -57,8 +56,10 @@ def hydra_literal(value: Any) -> str:
     if isinstance(value, str):
         value = _coerce_scalar_string(value)
         if isinstance(value, str):
-            # Hydra preserves JSON's backslash-n literally instead of decoding a newline.
-            return QuotedString(text=value, quote=Quote.double).with_quotes()
+            # Hydra unescapes backslashes only before quotes, including the closing quote.
+            # Keep actual newlines distinct from literal backslash-n sequences.
+            escaped = re.sub(r'(\\+)(?="|\Z)', r"\1\1", value)
+            return '"' + escaped.replace('"', r'\"') + '"'
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:

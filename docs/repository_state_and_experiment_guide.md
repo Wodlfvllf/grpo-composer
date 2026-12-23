@@ -275,6 +275,7 @@ Legend:
 
 - `configs/papers/info_grpo.yaml` ([Info-GRPO](https://arxiv.org/abs/2610.34949))
   - `composer_flow: info_grpo` appends a newline and the seed text to the second half of each training group. The two halves share one GRPO advantage group. Validation uses unmodified prompts.
+  - Molab builds launch arguments in the notebook kernel using PyYAML. Only the training interpreter needs Hydra. The launcher passes the seed's actual newline through to that interpreter.
   - The actor must supply full-vocabulary categorical entropy aligned with the response tokens. Missing or misaligned entropy is an error; sampled-action log probabilities are not a fallback.
   - Eq. 2 sums valid token entropies over all trajectories in each branch of a prompt. `actor/info_h_ori` and `actor/info_h_aug` average those sums over prompts only. The loss adds `0.005 * (H_aug - 0.5 * H_ori)` to the unchanged per-response `token_mean` policy loss.
   - This mixed reduction is a Composer choice, not a verified author implementation. With four trajectories per branch of 200 valid tokens each, the entropy term is 800 times its former per-token mean. Check the loss and gradient norm in a smoke run before scaling up.

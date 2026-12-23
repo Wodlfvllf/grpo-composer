@@ -1,14 +1,36 @@
 from __future__ import annotations
 
+import runpy
 import sys
 from pathlib import Path
 
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import launcher_common as lc
+
+
+def test_molab_builds_info_grpo_overrides_without_hydra(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "hydra", None)
+    for name in list(sys.modules):
+        if name.startswith("hydra."):
+            monkeypatch.delitem(sys.modules, name)
+
+    launcher = runpy.run_path(str(SCRIPTS_DIR / "launcher_common.py"))
+    recipe = SCRIPTS_DIR.parent / "configs/papers/info_grpo.yaml"
+    overrides = launcher["composer_yaml_to_overrides"](recipe)
+    assert '++composer.info_seed_template="\nChoosing random seed {z}..."' in overrides
+
+
+def test_hydra_literal_round_trips_newlines_quotes_and_backslashes() -> None:
+    hydra = pytest.importorskip("hydra")
+    text = '\nChoosing "seed" {z}...\\nliteral\\"suffix\\'
+    with hydra.initialize(config_path=None, version_base=None):
+        cfg = hydra.compose(overrides=[f"++template={lc.hydra_literal(text)}"])
+    assert cfg.template == text
 
 
 def test_build_train_grpo_command() -> None:
