@@ -230,7 +230,7 @@ Below is a practical readiness table based on actual config values plus hard req
 Legend:
 - Ready now: expected to run with current pipeline and available batch fields
 - Data-dependent: code exists but extra batch columns/signals must be provided
-- Architecture work needed: requires rollout/control-flow changes not yet present
+- Seeded rollouts: requires the training-time Info-GRPO flow and grouped actor updates
 - Paper-fidelity mismatch: config comments describe behavior not currently activated
 
 ### 8.1 Ready now (or close to ready)
@@ -271,11 +271,13 @@ Legend:
 - `configs/papers/posterior_grpo.yaml`
   - same posterior reward requirements
 
-### 8.3 Architecture work needed
+### 8.3 Seeded rollouts
 
-- `configs/papers/info_grpo.yaml`
-  - mutual info regularizer requires augmented rollout tensors (`log_probs_aug`, `mask_aug`)
-  - this typically needs dual rollout logic or equivalent augmentation flow not currently wired end-to-end
+- `configs/papers/info_grpo.yaml` ([Info-GRPO](https://arxiv.org/abs/2610.34949))
+  - `composer_flow: info_grpo` appends a newline and the seed text to the second half of each training group. The two halves share one GRPO advantage group. Validation uses unmodified prompts.
+  - The actor must supply full-vocabulary categorical entropy aligned with the response tokens. Missing or misaligned entropy is an error; sampled-action log probabilities are not a fallback.
+  - Eq. 2 sums valid token entropies over all trajectories in each branch of a prompt. `actor/info_h_ori` and `actor/info_h_aug` average those sums over prompts only. The loss adds `0.005 * (H_aug - 0.5 * H_ori)` to the unchanged per-response `token_mean` policy loss.
+  - This mixed reduction is a Composer choice, not a verified author implementation. With four trajectories per branch of 200 valid tokens each, the entropy term is 800 times its former per-token mean. Check the loss and gradient norm in a smoke run before scaling up.
 
 ### 8.4 Currently wired with grouped actor constraints
 
@@ -428,7 +430,7 @@ Based on your run history, the following issues are known and relevant:
    - strata ids
    - RTS scores
    - posterior reward channels
-2. Implement or integrate dual-rollout path for Info-GRPO.
+2. Check Info-GRPO memory use with differentiable full-vocabulary entropy on the target GPU.
 3. Add runtime smoke tests for `lambda_learnable=true` variants.
 4. Add tests for each component family plus config-level readiness tests.
 

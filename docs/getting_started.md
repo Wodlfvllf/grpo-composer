@@ -51,4 +51,4 @@ If either fails, training exits immediately with actionable errors.
 - missing `actor_rollout_ref.actor.policy_loss.loss_mode=composer`
 - grouped rollout configs with actor shuffle/dynamic batching enabled
 - missing required parquet columns for special estimators/reward pipelines
-- unsupported Info-GRPO path without augmented rollout tensors
+- odd rollout counts for Info-GRPO at trainer setup, or missing categorical entropy at actor update

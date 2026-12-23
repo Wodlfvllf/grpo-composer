@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
+from hydra.core.override_parser.types import Quote, QuotedString
 
 _SCIENTIFIC_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+$")
 _INTEGER_RE = re.compile(r"^-?\d+$")
@@ -56,6 +56,9 @@ def _coerce_scalar_string(value: str) -> Any:
 def hydra_literal(value: Any) -> str:
     if isinstance(value, str):
         value = _coerce_scalar_string(value)
+        if isinstance(value, str):
+            # Hydra preserves JSON's backslash-n literally instead of decoding a newline.
+            return QuotedString(text=value, quote=Quote.double).with_quotes()
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:

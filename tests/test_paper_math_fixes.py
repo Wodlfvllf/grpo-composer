@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -188,7 +190,8 @@ def test_amir_preference_averages_over_valid_pairs_ignoring_zero_pair_groups() -
 
 def test_info_grpo_regularizer_uses_categorical_entropy_with_gradients() -> None:
     reg = MutualInformationRegularizer(alpha=0.5, detach_ori_entropy=False)
-    mask = torch.ones((2, 3))
+    mask = torch.tensor([[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+    mask_aug = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
     entropy_ori = torch.full((2, 3), 1.2, requires_grad=True)
     entropy_aug = torch.full((2, 3), 0.7, requires_grad=True)
     dummy_lp = torch.zeros((2, 3))
@@ -197,14 +200,24 @@ def test_info_grpo_regularizer_uses_categorical_entropy_with_gradients() -> None
         log_probs=dummy_lp,
         ref_log_probs=dummy_lp,
         mask=mask,
-        mask_aug=mask,
+        mask_aug=mask_aug,
         entropy=entropy_ori,
         entropy_aug=entropy_aug,
     )
-    assert loss.item() == pytest.approx(-(0.5 * 1.2 - 0.7))
+    assert loss.item() == pytest.approx(5 * 0.7 - 0.5 * 4 * 1.2)
     loss.backward()
-    assert entropy_ori.grad is not None and torch.all(entropy_ori.grad < 0.0)
-    assert entropy_aug.grad is not None and torch.all(entropy_aug.grad > 0.0)
+    torch.testing.assert_close(entropy_ori.grad, -0.5 * mask)
+    torch.testing.assert_close(entropy_aug.grad, mask_aug)
+
+
+def test_info_grpo_does_not_substitute_sampled_log_probs_for_missing_entropy() -> None:
+    lp = torch.full((2, 3), -1.0)
+    mask = torch.ones_like(lp)
+    with pytest.raises(ValueError, match="categorical entropy"):
+        MutualInformationRegularizer().compute_regularization(
+            log_probs=lp, ref_log_probs=lp, mask=mask, log_probs_aug=lp, mask_aug=mask,
+            entropy=torch.ones_like(lp), entropy_aug=None,
+        )
 
 
 def test_grpo_lead_sample_std_and_independent_batched_lengths():
@@ -316,7 +329,10 @@ def test_tic_grpo_trajectory_clip_caps_both_signs_and_keeps_gradient() -> None:
 
 def test_info_grpo_seed_injection_updates_raw_prompt_ids_for_vllm() -> None:
     pytest.importorskip("verl")
+    from hydra import compose, initialize
+
     from grpo_composer.integrations.verl.flow_plugins.info_grpo import _inject_latent_seeds
+    from scripts.launcher_common import composer_yaml_to_overrides
 
     class _DummyTokenizer:
         pad_token_id = 0
@@ -324,7 +340,7 @@ def test_info_grpo_seed_injection_updates_raw_prompt_ids_for_vllm() -> None:
         @staticmethod
         def encode(text: str, add_special_tokens: bool = False) -> list[int]:
             del add_special_tokens
-            return [900 + len(text)]
+            return list(text.encode())
 
     # 1 prompt repeated G_total = 4 times (2 ori + 2 aug)
     input_ids = torch.tensor([[0, 10, 11], [0, 10, 11], [0, 10, 11], [0, 10, 11]])
@@ -338,11 +354,15 @@ def test_info_grpo_seed_injection_updates_raw_prompt_ids_for_vllm() -> None:
         non_tensor_batch={"raw_prompt_ids": raw_prompt_ids},
         meta_info={"rollout_n": 4},
     )
-    out = _inject_latent_seeds(batch, _DummyTokenizer(), {"info_num_latents": 10})
+    recipe = Path(__file__).resolve().parents[1] / "configs/papers/info_grpo.yaml"
+    with initialize(config_path=None, version_base=None):
+        cfg = compose(overrides=composer_yaml_to_overrides(recipe))
+    out = _inject_latent_seeds(batch, _DummyTokenizer(), dict(cfg.composer))
 
-    # First 2 (ori) keep length 2; last 2 (aug) have the seed token appended in raw_prompt_ids!
-    assert len(out.non_tensor_batch["raw_prompt_ids"][0]) == 2
-    assert len(out.non_tensor_batch["raw_prompt_ids"][1]) == 2
-    assert len(out.non_tensor_batch["raw_prompt_ids"][2]) == 3
-    assert len(out.non_tensor_batch["raw_prompt_ids"][3]) == 3
+    for i, ids in enumerate(out.non_tensor_batch["raw_prompt_ids"]):
+        z = out.non_tensor_batch["info_latent_id"][i]
+        suffix = b"" if i < 2 else f"\nChoosing random seed {z}...".encode()
+        assert ids == [10, 11, *suffix]
+        active = out.batch["attention_mask"][i].bool()
+        assert out.batch["input_ids"][i, active].tolist() == ids
 

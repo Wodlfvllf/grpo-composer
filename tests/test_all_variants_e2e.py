@@ -560,6 +560,42 @@ def test_tic_grpo_clip_does_not_fallthrough_to_actor_config_0_2() -> None:
     assert torch.allclose(clipped, torch.ones((2, 1)))
 
 
+def test_info_grpo_loss_averages_branch_sums_over_prompts_only() -> None:
+    cfg = OmegaConf.load(REPO_ROOT / "configs/papers/info_grpo.yaml")
+    mask = torch.tensor([[1.0, 0.0]] * 4 + [[1.0, 1.0]] * 8 + [[1.0, 0.0]] * 4)
+    entropy = torch.ones_like(mask, requires_grad=True)
+    lp = torch.zeros_like(mask)
+    try:
+        loss, metrics = compute_composer_loss(
+            lp, lp, torch.zeros_like(mask), mask, config={}, composer_config=dict(cfg.composer),
+            rollout_n=8, entropy=entropy,
+        )
+    finally:
+        set_composer_config({})
+
+    # Prompt 1: H_ori=4, H_aug=8. Prompt 2: H_ori=8, H_aug=4.
+    assert metrics["actor/info_h_ori"] == pytest.approx(6.0)
+    assert metrics["actor/info_h_aug"] == pytest.approx(6.0)
+    assert loss.item() == pytest.approx((0.005 * (8 - 0.5 * 4) + 0.005 * (4 - 0.5 * 8)) / 2)
+    loss.backward()
+    weights = torch.tensor([-0.5] * 4 + [1.0] * 4).repeat(2)
+    torch.testing.assert_close(entropy.grad, 0.005 * weights[:, None] * mask / 2)
+
+
+@pytest.mark.parametrize("entropy", [None, torch.ones(4, 4)])
+def test_info_grpo_loss_requires_token_aligned_entropy(entropy: torch.Tensor | None) -> None:
+    cfg = OmegaConf.load(REPO_ROOT / "configs/papers/info_grpo.yaml")
+    lp = torch.zeros(8, 2)
+    try:
+        with pytest.raises(ValueError, match="categorical entropy"):
+            compute_composer_loss(
+                lp, lp, lp, torch.ones_like(lp), config={}, composer_config=dict(cfg.composer),
+                rollout_n=8, entropy=entropy,
+            )
+    finally:
+        set_composer_config({})
+
+
 def test_info_grpo_latent_seed_width_is_deterministic_across_dapo_gen_batches() -> None:
     class _FakeTokenizer:
         pad_token_id = 0

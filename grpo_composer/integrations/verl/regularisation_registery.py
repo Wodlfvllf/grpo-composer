@@ -16,11 +16,14 @@ from grpo_composer.core.regularizers.preference import PreferenceRegularizer
 
 from .loss_context import (
     config_get as _config_get,
+)
+from .loss_context import (
     config_get_context as _config_get_context,
 )
 from .utils import (
-    _as_tensor, 
+    _as_tensor,
     _compute_tr_token_weights,
+    _shape_debug,
     _to_bool_flag,
     _validate_tensor_shape,
 )
@@ -188,69 +191,41 @@ def reg_preference(log_prob, old_log_prob, response_mask, config, **kwargs):
 
 
 def reg_mutual_info(log_prob, old_log_prob, response_mask, config, **kwargs):
-    alpha = float(_config_get(config, "info_alpha", 0.5))
-    entropy_full = kwargs.get("entropy")
-    # Default detach_ori_entropy=False when full-vocab categorical entropy is available (Paper Eq. 2 & 18),
-    # and True only when falling back to sampled-action NLL.
-    default_detach = entropy_full is None
-    detach_ori_entropy = _to_bool_flag(
-        _config_get(config, "info_detach_ori_entropy", default_detach),
-        default=default_detach,
+    if _config_get(config, "composer_flow", "") != "info_grpo":
+        raise ValueError("regularizer='mutual_info' requires composer_flow='info_grpo'.")
+
+    rollout_n = int(kwargs.get("rollout_n", kwargs.get("n", 8)))
+    if rollout_n <= 1 or rollout_n % 2 != 0:
+        raise ValueError(
+            "regularizer='mutual_info' requires even rollout.n > 1: "
+            f"total original + augmented trajectories, got {rollout_n}"
+        )
+    rows, tokens = log_prob.shape
+    if rows % rollout_n != 0:
+        raise ValueError(
+            f"Microbatch size ({rows}) must be cleanly divisible by rollout.n ({rollout_n}) "
+            "for dynamic Info-GRPO mutual info splitting."
+        )
+
+    entropy = kwargs.get("entropy")
+    if not isinstance(entropy, torch.Tensor) or entropy.shape != log_prob.shape:
+        raise ValueError(
+            "regularizer='mutual_info' requires full-vocabulary categorical entropy "
+            f"matching log_prob shape {tuple(log_prob.shape)}, got {_shape_debug(entropy)}."
+        )
+
+    # Keep the prompt dimension separate: Eq. 2 sums both remaining axes per branch.
+    shape = (rows // rollout_n, rollout_n, tokens)
+    mask_ori, mask_aug = response_mask.reshape(shape).chunk(2, dim=1)
+    entropy_ori, entropy_aug = entropy.reshape(shape).chunk(2, dim=1)
+    regularizer = MutualInformationRegularizer(
+        alpha=float(_config_get(config, "info_alpha", 0.5)),
+        detach_ori_entropy=_to_bool_flag(_config_get(config, "info_detach_ori_entropy", False)),
     )
-    regularizer = MutualInformationRegularizer(alpha=alpha, detach_ori_entropy=detach_ori_entropy)
-
-    # Info-GRPO Dynamic Hook Path:
-    # log_prob (and optional full-vocab entropy) contains 2G sequences per prompt:
-    # first G are original (T_ori), second G are seed-augmented (T_aug).
-    is_info_grpo = _config_get(config, "composer_flow", "") == "info_grpo"
-
-    if is_info_grpo:
-        G_total = int(kwargs.get("rollout_n", kwargs.get("n", 8)))
-        if G_total <= 1 or G_total % 2 != 0:
-            raise ValueError(
-                "regularizer='mutual_info' requires even rollout.n > 1: "
-                f"total original + augmented trajectories, got {G_total}"
-            )
-
-        B_micro = log_prob.shape[0]
-        if B_micro % G_total != 0:
-            raise ValueError(
-                f"Microbatch size ({B_micro}) must be cleanly divisible by rollout.n ({G_total}) "
-                "for dynamic Info-GRPO mutual info splitting."
-            )
-
-        B_prompts = B_micro // G_total
-        G = G_total // 2
-
-        lp_reshaped = log_prob.view(B_prompts, G_total, -1)
-        mask_reshaped = response_mask.view(B_prompts, G_total, -1)
-
-        T_dim = lp_reshaped.shape[2]
-        log_probs_ori = lp_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
-        mask_ori = mask_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
-
-        log_probs_aug = lp_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
-        mask_aug = mask_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
-
-        entropy_ori = None
-        entropy_aug = None
-        if isinstance(entropy_full, torch.Tensor) and entropy_full.shape == log_prob.shape:
-            ent_reshaped = entropy_full.view(B_prompts, G_total, T_dim)
-            entropy_ori = ent_reshaped[:, :G, :].reshape(B_prompts * G, T_dim)
-            entropy_aug = ent_reshaped[:, G:, :].reshape(B_prompts * G, T_dim)
-
-        active_log_prob = log_probs_ori
-        active_response_mask = mask_ori
-        active_old_log_prob = old_log_prob.view(B_prompts, G_total, T_dim)[:, :G, :].reshape(B_prompts * G, T_dim)
-
-    else:
-        raise ValueError("regularizer='mutual_info' requires G_total to be even for dynamic Info-GRPO mutual info splitting.")
-
     return regularizer.compute_regularization(
-        log_probs=active_log_prob,
-        ref_log_probs=active_old_log_prob,
-        mask=active_response_mask,
-        log_probs_aug=log_probs_aug,
+        log_probs=log_prob.reshape(shape)[:, : rollout_n // 2],
+        ref_log_probs=old_log_prob.reshape(shape)[:, : rollout_n // 2],
+        mask=mask_ori,
         mask_aug=mask_aug,
         entropy=entropy_ori,
         entropy_aug=entropy_aug,

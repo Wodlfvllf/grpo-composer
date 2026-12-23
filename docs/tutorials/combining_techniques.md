@@ -32,4 +32,4 @@ composer:
 
 - `actor_rollout_ref.actor.policy_loss.loss_mode` must be `composer`.
 - Some estimators/pipelines require extra dataset columns in parquet files.
-- Info-GRPO-style mutual information paths need extra rollout tensors not present in the default launcher path.
+- Pair `regularizer: mutual_info` with `composer_flow: info_grpo` and intact, even-sized rollout groups. The actor must produce categorical entropy for both halves; no extra dataset columns are required.

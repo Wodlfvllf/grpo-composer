@@ -14,12 +14,13 @@
 #     T_ori: standard rollouts from π_θ(·|s0)
 #     T_aug: z-conditioned rollouts from π_θ(·|s0, z) where z ~ p(Z)
 #   Both sets feed into GRPO advantage computation.
-#   The MI regularizer only uses their log-probs.
+#   The MI regularizer requires full-vocabulary categorical entropy for both sets.
 #
 # Components:
 #   Advantage:     Standard GRPO (computed on T_ori ∪ T_aug)
 #   Clipping:      Symmetric (base GRPO)
-#   Aggregation:   Token mean (base GRPO)
+#   Aggregation:   Policy: token mean per response (base GRPO).
+#                  Entropy: sum valid tokens and rollouts per branch, then average prompts.
 #   Regularizer:   Mutual Information (Info-GRPO specific!)
 #                  → core/regularizers/mutual_information.py
 #
@@ -49,11 +50,11 @@ composer:
   agg_mode: token_mean
   regularizer: mutual_info
   info_alpha: 0.5
-  # Full-vocab categorical token Shannon entropies are differentiated directly
-  # per Info-GRPO Eq. (2) & Eq. (18) (no stop-gradient needed).
+  # Differentiate both branches of Eq. (2); sampled log-probabilities are not a substitute.
   info_detach_ori_entropy: false
   info_num_latents: 10
   info_seed_template: "\nChoosing random seed {z}..."
+  # With summed entropy, the regularizer's scale grows with the number of valid tokens.
   reg_coef: 0.005
   composer_flow: info_grpo
 
